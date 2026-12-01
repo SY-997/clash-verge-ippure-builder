@@ -1,5 +1,1582 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 179be4dd18039094a112ff65fbfc9a89ddb6d4f5..6f6d6bc9479bc40e08c1a2f4d6db90b28cdf64e2 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1111,6 +1111,7 @@ dependencies = [
+  "getrandom 0.4.3",
+  "libc",
+  "log",
++ "md-5",
+  "minisign-verify",
+  "nanoid",
+  "network-interface",
+@@ -1156,6 +1157,7 @@ dependencies = [
+  "tauri-plugin-wdio-webdriver",
+  "tauri-plugin-window-state",
+  "tauri-specta",
++ "tempfile",
+  "tokio",
+  "tokio-rustls",
+  "tokio-stream",
+diff --git a/src-tauri/Cargo.toml b/src-tauri/Cargo.toml
+index fa96f1e8f88976ecfeca8716d0254c8a27618d7d..302687be2081fa5fbbd1bd2ae332ddafd05b3187 100755
+--- a/src-tauri/Cargo.toml
++++ b/src-tauri/Cargo.toml
+@@ -145,7 +145,10 @@ objc2-app-kit = { version = "0.3.2", features = [
+ 
+ [target.'cfg(windows)'.dependencies]
+ deelevate = { workspace = true }
++md-5 = "0.10.6"
+ runas = "=1.2.0"
++tempfile = "3.27.0"
++tokio = { workspace = true, features = ["io-util", "process"] }
+ winreg = "0.56.0"
+ windows-service = "0.8.1"
+ windows = { version = "0.62.2", features = ["Win32_Globalization"] }
+diff --git a/src-tauri/src/cmd/mod.rs b/src-tauri/src/cmd/mod.rs
+index 1bb2d30411f9ea55bb79c097ffb890d272198107..2bd5fb59e222359c1afeef7a77212ff17d168e40 100644
+--- a/src-tauri/src/cmd/mod.rs
++++ b/src-tauri/src/cmd/mod.rs
+@@ -99,6 +99,7 @@ pub mod lightweight;
+ pub mod listener;
+ pub mod media_unlock_checker;
+ pub mod network;
++pub mod node_ip_quality;
+ pub mod profile;
+ pub mod proxy;
+ pub mod runtime;
+diff --git a/src-tauri/src/cmd/node_ip_quality/group.rs b/src-tauri/src/cmd/node_ip_quality/group.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9b78a45aec4e588f1a14e0f06d010cebb4cb00f6
+--- /dev/null
++++ b/src-tauri/src/cmd/node_ip_quality/group.rs
+@@ -0,0 +1,317 @@
++use super::{
++    lookup::{self, ProxyIpQuality},
++    probe,
++};
++use crate::{
++    config::{Config, runtime::IRuntime},
++    core::CoreManager,
++};
++use futures::{StreamExt as _, stream};
++use reqwest::{Client, redirect::Policy};
++use std::{
++    collections::{HashMap, hash_map::Entry},
++    net::IpAddr,
++    sync::{Arc, LazyLock},
++    time::Duration,
++};
++use tauri::ipc::Channel;
++use tokio::{
++    sync::Mutex,
++    time::{Instant, sleep_until},
++};
++
++const PROBE_CHUNK_SIZE: usize = 24;
++const EGRESS_CONCURRENCY: usize = 6;
++const REPORT_CONCURRENCY: usize = 4;
++// 1ms.dog allows 20 fresh lookups per minute. Cache misses share this start interval.
++const REPORT_INTERVAL: Duration = Duration::from_millis(3_100);
++const REPORT_TIMEOUT: Duration = Duration::from_secs(15);
++const REPORT_TTL: Duration = Duration::from_secs(15 * 60);
++const DEFAULT_BACKOFF: Duration = Duration::from_secs(60);
++const MAX_BACKOFF_WAIT: Duration = Duration::from_secs(90);
++
++static REPORT_CACHE: LazyLock<Mutex<ReportCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
++static NEXT_REPORT: Mutex<Option<Instant>> = Mutex::const_new(None);
++type ReportCache = HashMap<IpAddr, (Instant, ProxyIpQuality)>;
++
++#[derive(Debug, serde::Deserialize, specta::Type)]
++#[serde(rename_all = "camelCase")]
++pub(crate) struct ProxyIpQualityTarget {
++    pub(super) proxy_name: String,
++    pub(super) provider_name: Option<String>,
++}
++
++#[derive(Debug, Clone, serde::Serialize, specta::Type)]
++#[serde(rename_all = "camelCase")]
++pub(crate) struct ProxyIpQualityUpdate {
++    index: u32,
++    quality: ProxyIpQuality,
++}
++
++struct ProfileSnapshot {
++    uid: String,
++    runtime: Arc<Box<IRuntime>>,
++    core: smartstring::alias::String,
++    generation: u64,
++}
++
++impl ProfileSnapshot {
++    /// Capture the committed profile and core under the same ownership boundary.
++    async fn capture(uid: String) -> Result<Self, ProxyIpQuality> {
++        let manager = CoreManager::global();
++        let _config_write = Config::try_lock_config_write().map_err(|_| ProxyIpQuality::Busy)?;
++        let _lifecycle = manager.lifecycle_lock.try_lock().map_err(|_| ProxyIpQuality::Busy)?;
++        let generation = manager
++            .current_core_readiness_generation()
++            .ok_or(ProxyIpQuality::Unavailable)?;
++        if Config::profiles().await.data_arc().current.as_deref() != Some(uid.as_str()) {
++            return Err(ProxyIpQuality::Unavailable);
++        }
++        Ok(Self {
++            uid,
++            runtime: Config::runtime().await.data_arc(),
++            core: Config::verge().await.data_arc().get_valid_clash_core(),
++            generation,
++        })
++    }
++
++    /// A switch or reload invalidates pending node-to-egress associations.
++    async fn is_current(&self) -> bool {
++        CoreManager::global().current_core_readiness_generation() == Some(self.generation)
++            && Arc::ptr_eq(&self.runtime, &Config::runtime().await.data_arc())
++            && Config::profiles().await.data_arc().current.as_deref() == Some(self.uid.as_str())
++    }
++}
++
++struct BatchResults<'a> {
++    channel: &'a Channel<ProxyIpQualityUpdate>,
++    values: Vec<Option<ProxyIpQualityUpdate>>,
++}
++
++impl<'a> BatchResults<'a> {
++    /// Reserve one terminal result per target, including nodes without an exit.
++    fn new(channel: &'a Channel<ProxyIpQualityUpdate>, len: usize) -> Self {
++        Self {
++            channel,
++            values: (0..len).map(|_| None).collect(),
++        }
++    }
++
++    /// Stream results as they arrive while retaining them for the final reply.
++    fn set(&mut self, index: usize, quality: ProxyIpQuality) {
++        if self.values[index].is_some() {
++            return;
++        }
++        let update = ProxyIpQualityUpdate {
++            index: u32::try_from(index).expect("batch index exceeds the IPC type"),
++            quality,
++        };
++        let _ = self.channel.send(update.clone());
++        self.values[index] = Some(update);
++    }
++
++    /// A complete reply reconciles any channel messages still in transit.
++    fn finish(mut self, fallback: ProxyIpQuality) -> Vec<ProxyIpQualityUpdate> {
++        for index in 0..self.values.len() {
++            if self.values[index].is_none() {
++                self.set(index, fallback.clone());
++            }
++        }
++        self.values.into_iter().flatten().collect()
++    }
++}
++
++/// Checks explicitly requested group nodes without selecting them in the main core.
++#[tauri::command]
++#[specta::specta]
++pub(crate) async fn query_proxy_group_ip_quality(
++    profile_uid: String,
++    targets: Vec<ProxyIpQualityTarget>,
++    on_result: Channel<ProxyIpQualityUpdate>,
++) -> Vec<ProxyIpQualityUpdate> {
++    if targets.is_empty() {
++        return Vec::new();
++    }
++    let mut results = BatchResults::new(&on_result, targets.len());
++    // Only one report pipeline owns the provider quota and in-memory cache.
++    let Ok(mut cache) = REPORT_CACHE.try_lock() else {
++        return results.finish(ProxyIpQuality::Busy);
++    };
++    let snapshot = match ProfileSnapshot::capture(profile_uid).await {
++        Ok(snapshot) => snapshot,
++        Err(quality) => return results.finish(quality),
++    };
++    let Some(egresses) = identify_group_egresses(&snapshot, &targets, &mut results).await else {
++        return results.finish(ProxyIpQuality::Unavailable);
++    };
++    let remaining = fill_group_reports(&snapshot, egresses, &mut cache, &mut results).await;
++    results.finish(remaining)
++}
++
++/// Discover current exits in bounded waves; no lifecycle lock is held while querying reports.
++async fn identify_group_egresses(
++    snapshot: &ProfileSnapshot,
++    targets: &[ProxyIpQualityTarget],
++    results: &mut BatchResults<'_>,
++) -> Option<Vec<Option<IpAddr>>> {
++    let config = snapshot.runtime.config.as_ref()?;
++    let manager = CoreManager::global();
++    let mut egresses = vec![None; targets.len()];
++    for (wave, chunk) in targets.chunks(PROBE_CHUNK_SIZE).enumerate() {
++        let lifecycle = manager.lifecycle_lock.lock().await;
++        if !snapshot.is_current().await {
++            return None;
++        }
++        let offset = wave * PROBE_CHUNK_SIZE;
++        let probe = match probe::start_group(config, &snapshot.core, chunk).await {
++            Ok(Some(probe)) => probe,
++            outcome => {
++                let quality = if outcome.is_ok() {
++                    ProxyIpQuality::Unsupported
++                } else {
++                    ProxyIpQuality::Unavailable
++                };
++                for index in offset..offset + chunk.len() {
++                    results.set(index, quality.clone());
++                }
++                continue;
++            }
++        };
++
++        {
++            let clients: Vec<_> = (0..chunk.len()).map(|index| probe.client(index).cloned()).collect();
++            let checks = stream::iter(clients.into_iter().enumerate())
++                .map(|(index, client)| async move {
++                    let egress = match client {
++                        Some(client) => lookup::identify_batch_egress(&client).await,
++                        None => Err(ProxyIpQuality::Unsupported),
++                    };
++                    (offset + index, egress)
++                })
++                .buffer_unordered(EGRESS_CONCURRENCY);
++            tokio::pin!(checks);
++            while let Some((index, outcome)) = checks.next().await {
++                match outcome {
++                    Ok(ip) => egresses[index] = Some(ip),
++                    Err(quality) => results.set(index, quality),
++                }
++            }
++        }
++        probe.stop().await;
++        drop(lifecycle);
++    }
++    snapshot.is_current().await.then_some(egresses)
++}
++
++/// Coalesce repeated public IPs and stream cached or newly completed reports to every matching row.
++async fn fill_group_reports(
++    snapshot: &ProfileSnapshot,
++    egresses: Vec<Option<IpAddr>>,
++    cache: &mut ReportCache,
++    results: &mut BatchResults<'_>,
++) -> ProxyIpQuality {
++    if !snapshot.is_current().await {
++        return ProxyIpQuality::Unavailable;
++    }
++    cache.retain(|_, (expires, _)| *expires > Instant::now());
++    let mut positions = HashMap::<IpAddr, usize>::new();
++    let mut pending: Vec<(IpAddr, Vec<usize>)> = Vec::new();
++    for (index, ip) in egresses.into_iter().enumerate() {
++        let Some(ip) = ip else { continue };
++        if let Some((_, quality)) = cache.get(&ip) {
++            results.set(index, quality.clone());
++            continue;
++        }
++        match positions.entry(ip) {
++            Entry::Occupied(entry) => pending[*entry.get()].1.push(index),
++            Entry::Vacant(entry) => {
++                entry.insert(pending.len());
++                pending.push((ip, vec![index]));
++            }
++        }
++    }
++    if pending.is_empty() {
++        return ProxyIpQuality::Unavailable;
++    }
++
++    // Report lookups are separate from the tested exits and share one rate limiter.
++    let Ok(client) = Client::builder()
++        .https_only(true)
++        .redirect(Policy::none())
++        .timeout(REPORT_TIMEOUT)
++        .build()
++    else {
++        return ProxyIpQuality::Unavailable;
++    };
++    let requests = stream::iter(pending)
++        .map(|(ip, indices)| {
++            let client = &client;
++            async move { (ip, indices, request_report(client, snapshot, ip).await) }
++        })
++        .buffer_unordered(REPORT_CONCURRENCY);
++    tokio::pin!(requests);
++    while let Some((ip, indices, quality)) = requests.next().await {
++        if !snapshot.is_current().await {
++            break;
++        }
++        // Do not repeat a provider-wide throttle for the remainder of this group.
++        if matches!(quality, ProxyIpQuality::RateLimited) {
++            return quality;
++        }
++        if matches!(quality, ProxyIpQuality::Found { .. }) {
++            cache.insert(ip, (Instant::now() + REPORT_TTL, quality.clone()));
++        }
++        for index in indices {
++            results.set(index, quality.clone());
++        }
++    }
++    ProxyIpQuality::Unavailable
++}
++
++/// Admit one request across all workers, honoring provider backoff before new starts.
++async fn wait_for_report_slot(snapshot: &ProfileSnapshot) -> Result<(), ProxyIpQuality> {
++    loop {
++        if !snapshot.is_current().await {
++            return Err(ProxyIpQuality::Unavailable);
++        }
++        let delay = {
++            let mut next = NEXT_REPORT.lock().await;
++            let now = Instant::now();
++            match *next {
++                Some(deadline) if deadline > now => deadline,
++                _ => {
++                    *next = Some(now + REPORT_INTERVAL);
++                    return Ok(());
++                }
++            }
++        };
++        if delay.saturating_duration_since(Instant::now()) > MAX_BACKOFF_WAIT {
++            return Err(ProxyIpQuality::RateLimited);
++        }
++        sleep_until(delay).await;
++    }
++}
++
++/// Only a provider 429 is retried, with a shared, bounded wait.
++async fn request_report(client: &Client, snapshot: &ProfileSnapshot, ip: IpAddr) -> ProxyIpQuality {
++    for attempt in 0..2 {
++        if let Err(quality) = wait_for_report_slot(snapshot).await {
++            return quality;
++        }
++        let Ok(report) = lookup::lookup_ipqs(client, ip).await else {
++            return ProxyIpQuality::Unavailable;
++        };
++        if !matches!(report.quality, ProxyIpQuality::RateLimited) {
++            return report.quality;
++        }
++        let mut next = NEXT_REPORT.lock().await;
++        let now = Instant::now();
++        let backoff = report.retry_after.unwrap_or(DEFAULT_BACKOFF).max(REPORT_INTERVAL);
++        let deadline = now.checked_add(backoff).unwrap_or(now + DEFAULT_BACKOFF);
++        *next = Some(next.map_or(deadline, |current| current.max(deadline)));
++        if attempt == 1 {
++            return ProxyIpQuality::RateLimited;
++        }
++    }
++    ProxyIpQuality::RateLimited
++}
+diff --git a/src-tauri/src/cmd/node_ip_quality/lookup.rs b/src-tauri/src/cmd/node_ip_quality/lookup.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..07eea1661ee77e0ec98158f4c9d04a1e33d28e59
+--- /dev/null
++++ b/src-tauri/src/cmd/node_ip_quality/lookup.rs
+@@ -0,0 +1,337 @@
++use std::{net::IpAddr, time::Duration};
++
++use anyhow::{Result, anyhow};
++use reqwest::{Client, Response, StatusCode, Url, header::{CONTENT_TYPE, RETRY_AFTER}};
++use serde_json::Value;
++
++const IPURE_MY_IP_URL: &str = "https://ipure.dev/api/myip";
++const IPURE_REPORT_BASE_URL: &str = "https://ipure.dev/api/v1/ip/";
++const IPPURE_INFO_URL: &str = "https://my.ippure.com/v1/info";
++const IPIFY_URL: &str = "https://api64.ipify.org?format=json";
++const IPQS_API_URL: &str = "https://ipqs.1ms.dog/api/check";
++const MAX_RESPONSE_BYTES: usize = 64 * 1024;
++const MAX_IPQS_RESPONSE_BYTES: usize = 256 * 1024;
++
++#[derive(Debug, Clone, PartialEq, serde::Serialize, specta::Type)]
++#[serde(tag = "status", rename_all = "camelCase")]
++pub(crate) enum ProxyIpQuality {
++    Found {
++        source: ProxyIpQualitySource,
++        ip: Option<String>,
++        score: Option<f64>,
++        residential: Option<bool>,
++        broadcast: Option<bool>,
++    },
++    NotListed,
++    RateLimited,
++    Busy,
++    Unsupported,
++    Unavailable,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, specta::Type)]
++#[serde(rename_all = "lowercase")]
++pub(crate) enum ProxyIpQualitySource {
++    Ipure,
++    Ippure,
++    Ipqs,
++}
++
++pub(super) struct ProviderLookup {
++    pub(super) quality: ProxyIpQuality,
++    pub(super) retry_after: Option<Duration>,
++}
++
++/// Looks up the current proxy egress and its anonymous IP quality report.
++pub(super) async fn lookup(client: &Client) -> Result<ProxyIpQuality> {
++    let egress_ip = match identify_egress(client).await {
++        Ok(ip) => ip,
++        Err(ProxyIpQuality::RateLimited) => return Ok(ProxyIpQuality::RateLimited),
++        Err(_) => return Err(anyhow!("Unable to identify proxy egress")),
++    };
++    let report_url = format!("{IPURE_REPORT_BASE_URL}{egress_ip}");
++    let report_response = client
++        .get(report_url)
++        .send()
++        .await
++        .map_err(|_| anyhow!("IPure report request failed"))?;
++
++    if report_response.status() == StatusCode::TOO_MANY_REQUESTS {
++        return Ok(ProxyIpQuality::RateLimited);
++    }
++
++    if report_response.status().is_success() {
++        let report_body = parse_json(report_response).await?;
++        return parse_ipure_report(&report_body, egress_ip);
++    }
++
++    if is_missing_key_response(report_response).await? {
++        if !egress_ip.is_ipv4() {
++            return Ok(ProxyIpQuality::NotListed);
++        }
++        return lookup_ippure(client, egress_ip).await;
++    }
++
++    Err(anyhow!("IPure report request failed"))
++}
++
++/// Identifies the single-node egress through the existing IPure endpoint.
++pub(super) async fn identify_egress(client: &Client) -> std::result::Result<IpAddr, ProxyIpQuality> {
++    get_egress(client, IPURE_MY_IP_URL).await
++}
++
++/// Identifies a batch lookup egress through IPify's dual-stack endpoint.
++pub(super) async fn identify_batch_egress(
++    client: &Client,
++) -> std::result::Result<IpAddr, ProxyIpQuality> {
++    get_egress(client, IPIFY_URL).await
++}
++
++/// Returns only a bounded, canonical IP from the selected egress endpoint.
++async fn get_egress(client: &Client, url: &str) -> std::result::Result<IpAddr, ProxyIpQuality> {
++    let response = client
++        .get(url)
++        .send()
++        .await
++        .map_err(|_| ProxyIpQuality::Unavailable)?;
++    if response.status() == StatusCode::TOO_MANY_REQUESTS {
++        return Err(ProxyIpQuality::RateLimited);
++    }
++    if !response.status().is_success() {
++        return Err(ProxyIpQuality::Unavailable);
++    }
++
++    let body = parse_json(response)
++        .await
++        .map_err(|_| ProxyIpQuality::Unavailable)?;
++    canonical_ip(&body).map_err(|_| ProxyIpQuality::Unavailable)
++}
++
++/// Looks up the requested IP and carries a provider cooldown when rate limited.
++pub(super) async fn lookup_ipqs(client: &Client, ip: IpAddr) -> Result<ProviderLookup> {
++    let ip = ip.to_canonical();
++    let ip_text = ip.to_string();
++    let mut url = Url::parse(IPQS_API_URL).map_err(|_| anyhow!("Invalid IPQS endpoint"))?;
++    url.query_pairs_mut()
++        .append_pair("ip", &ip_text)
++        .append_pair("format", "json");
++
++    let response = client
++        .get(url)
++        .send()
++        .await
++        .map_err(|_| anyhow!("IPQS request failed"))?;
++    if response.status() == StatusCode::TOO_MANY_REQUESTS {
++        return Ok(ProviderLookup {
++            quality: ProxyIpQuality::RateLimited,
++            retry_after: parse_retry_after(&response),
++        });
++    }
++    if !response.status().is_success() {
++        return Err(anyhow!("IPQS request failed"));
++    }
++
++    let body = parse_json_with_limit(response, MAX_IPQS_RESPONSE_BYTES).await?;
++    if canonical_ip(&body)? != ip {
++        return Err(anyhow!("IPQS report did not match the requested IP"));
++    }
++
++    let summary = body.get("summary");
++    Ok(ProviderLookup {
++        quality: ProxyIpQuality::Found {
++            source: ProxyIpQualitySource::Ipqs,
++            ip: Some(ip_text),
++            score: bounded_score(body.get("score")),
++            residential: ipqs_residential_value(summary.and_then(|value| value.get("type"))),
++            broadcast: ipqs_broadcast_value(summary),
++        },
++        retry_after: None,
++    })
++}
++
++/// Parses a bounded JSON response without exposing transport or payload details.
++async fn parse_json(response: Response) -> Result<Value> {
++    parse_json_with_limit(response, MAX_RESPONSE_BYTES).await
++}
++
++/// Parses a bounded JSON response without exposing transport or payload details.
++async fn parse_json_with_limit(mut response: Response, max_bytes: usize) -> Result<Value> {
++    if !has_json_content_type(&response) {
++        return Err(anyhow!("Invalid IP quality response"));
++    }
++    if response.content_length().is_some_and(|length| length > max_bytes as u64) {
++        return Err(anyhow!("IP quality response is too large"));
++    }
++
++    let mut body = Vec::new();
++    while let Some(chunk) = response
++        .chunk()
++        .await
++        .map_err(|_| anyhow!("Unable to read IP quality response"))?
++    {
++        if body.len().saturating_add(chunk.len()) > max_bytes {
++            return Err(anyhow!("IP quality response is too large"));
++        }
++        body.extend_from_slice(&chunk);
++    }
++
++    serde_json::from_slice(&body).map_err(|_| anyhow!("Invalid IP quality response"))
++}
++
++/// Parses delta-seconds or an HTTP date from the provider's cooldown header.
++fn parse_retry_after(response: &Response) -> Option<Duration> {
++    let value = response.headers().get(RETRY_AFTER)?.to_str().ok()?.trim();
++    if let Ok(seconds) = value.parse::<u64>() {
++        return Some(Duration::from_secs(seconds));
++    }
++
++    let normalized_date = value
++        .strip_suffix(" GMT")
++        .map(|date| format!("{date} +0000"));
++    let date = chrono::DateTime::parse_from_rfc2822(normalized_date.as_deref().unwrap_or(value))
++        .ok()?
++        .with_timezone(&chrono::Utc);
++    (date - chrono::Utc::now()).to_std().ok()
++}
++
++/// Verifies that a provider returned a JSON media type.
++fn has_json_content_type(response: &Response) -> bool {
++    response
++        .headers()
++        .get(CONTENT_TYPE)
++        .and_then(|value| value.to_str().ok())
++        .and_then(|value| value.split(';').next())
++        .is_some_and(|media_type| {
++            let media_type = media_type.trim().to_ascii_lowercase();
++            media_type == "application/json"
++                || (media_type.starts_with("application/") && media_type.ends_with("+json"))
++        })
++}
++
++/// Parses and canonicalizes the IP reported by a provider.
++fn canonical_ip(body: &Value) -> Result<IpAddr> {
++    body.get("ip")
++        .and_then(Value::as_str)
++        .ok_or_else(|| anyhow!("Invalid IP quality response"))?
++        .trim()
++        .parse::<IpAddr>()
++        .map(|ip| ip.to_canonical())
++        .map_err(|_| anyhow!("Invalid IP quality response"))
++}
++
++/// Recognizes only the report endpoint's documented missing-key response.
++async fn is_missing_key_response(response: Response) -> Result<bool> {
++    let status = response.status();
++    if status != StatusCode::UNAUTHORIZED {
++        return Ok(false);
++    }
++
++    let body = parse_json(response).await?;
++    let code = body
++        .get("error")
++        .and_then(|error| error.get("code"))
++        .and_then(Value::as_str);
++
++    Ok(code == Some("invalid_api_key"))
++}
++
++/// Uses IPPure only for an unlisted IPv4 report and verifies the observed egress.
++async fn lookup_ippure(client: &Client, expected_ip: IpAddr) -> Result<ProxyIpQuality> {
++    let response = client
++        .get(IPPURE_INFO_URL)
++        .send()
++        .await
++        .map_err(|_| anyhow!("IPPure request failed"))?;
++
++    if response.status() == StatusCode::TOO_MANY_REQUESTS {
++        return Ok(ProxyIpQuality::RateLimited);
++    }
++    if !response.status().is_success() {
++        return Err(anyhow!("IPPure request failed"));
++    }
++
++    let body = parse_json(response).await?;
++    if canonical_ip(&body)? != expected_ip {
++        return Err(anyhow!("IPPure egress did not match the observed proxy egress"));
++    }
++
++    Ok(ProxyIpQuality::Found {
++        source: ProxyIpQualitySource::Ippure,
++        ip: Some(expected_ip.to_string()),
++        score: bounded_score(body.get("fraudScore")),
++        residential: body.get("isResidential").and_then(Value::as_bool),
++        broadcast: body.get("isBroadcast").and_then(Value::as_bool),
++    })
++}
++
++/// Parses an IPure report only when it describes the observed proxy egress.
++fn parse_ipure_report(body: &Value, expected_ip: IpAddr) -> Result<ProxyIpQuality> {
++    let report = body
++        .get("data")
++        .ok_or_else(|| anyhow!("Invalid IPure report"))?;
++    if canonical_ip(report)? != expected_ip {
++        return Err(anyhow!("IPure report did not match the observed proxy egress"));
++    }
++
++    let risk = report.get("risk");
++    Ok(ProxyIpQuality::Found {
++        source: ProxyIpQualitySource::Ipure,
++        ip: Some(expected_ip.to_string()),
++        score: bounded_score(risk.and_then(|value| value.get("purity"))).map(|purity| 100.0 - purity),
++        residential: residential_value(report.get("usageType")),
++        broadcast: broadcast_value(report.get("nativeType")),
++    })
++}
++
++/// Accepts only finite scores in the providers' documented 0-100 range.
++fn bounded_score(value: Option<&Value>) -> Option<f64> {
++    value
++        .and_then(Value::as_f64)
++        .filter(|score| score.is_finite() && (0.0..=100.0).contains(score))
++}
++
++/// Maps a known usage category to residential status and leaves unknown values unset.
++fn residential_value(value: Option<&Value>) -> Option<bool> {
++    match value.and_then(Value::as_str) {
++        Some("residential") => Some(true),
++        Some("mobile" | "business" | "hosting" | "education" | "government") => Some(false),
++        _ => None,
++    }
++}
++
++/// Maps the explicit native/broadcast classification and leaves unknown values unset.
++fn broadcast_value(value: Option<&Value>) -> Option<bool> {
++    match value.and_then(Value::as_str) {
++        Some("native") => Some(false),
++        Some("broadcast") => Some(true),
++        _ => None,
++    }
++}
++
++/// Maps only recognized IPQS usage types to residential evidence.
++fn ipqs_residential_value(value: Option<&Value>) -> Option<bool> {
++    match value.and_then(Value::as_str)?.trim().to_ascii_lowercase().as_str() {
++        "residential" => Some(true),
++        "business" | "datacenter" | "education" | "government" | "hosting" | "mobile" | "proxy"
++        | "tor" | "vpn" => Some(false),
++        _ => None,
++    }
++}
++
++/// Maps native status only when its registration regions agree.
++fn ipqs_broadcast_value(summary: Option<&Value>) -> Option<bool> {
++    let summary = summary?;
++    let native = summary.get("native").and_then(Value::as_bool)?;
++    let cc = region_code(summary.get("cc"))?;
++    let reg_cc = region_code(summary.get("regCc"))?;
++    let same = cc.eq_ignore_ascii_case(reg_cc);
++    (native == same).then_some(!native)
++}
++
++/// Returns a non-empty region code for evidence checks.
++fn region_code(value: Option<&Value>) -> Option<&str> {
++    value
++        .and_then(Value::as_str)
++        .map(str::trim)
++        .filter(|value| value.len() == 2 && value.bytes().all(|byte| byte.is_ascii_alphabetic()))
++}
+diff --git a/src-tauri/src/cmd/node_ip_quality/mod.rs b/src-tauri/src/cmd/node_ip_quality/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b8f897e283f72691957d6a0b7fde4eddedc59e7c
+--- /dev/null
++++ b/src-tauri/src/cmd/node_ip_quality/mod.rs
+@@ -0,0 +1,83 @@
++pub(crate) mod group;
++mod lookup;
++mod probe;
++
++pub(crate) use group::ProxyIpQualityTarget;
++
++use crate::{config::Config, core::CoreManager};
++use lookup::ProxyIpQuality;
++use std::{sync::Arc, time::Duration};
++use tokio::{
++    sync::Mutex,
++    time::{Instant, timeout},
++};
++
++const MIN_PROBE_INTERVAL: Duration = Duration::from_secs(10);
++const RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(60);
++const LOOKUP_TIMEOUT: Duration = Duration::from_secs(18);
++static NEXT_PROBE: Mutex<Option<Instant>> = Mutex::const_new(None);
++
++/// Queries one explicitly selected node without switching the active proxy group.
++#[tauri::command]
++#[specta::specta]
++pub(crate) async fn query_proxy_ip_quality(profile_uid: String, proxy_name: String) -> ProxyIpQuality {
++    let Ok(mut next_probe) = NEXT_PROBE.try_lock() else {
++        return ProxyIpQuality::Busy;
++    };
++    if next_probe.is_some_and(|deadline| deadline > Instant::now()) {
++        return ProxyIpQuality::RateLimited;
++    }
++
++    let manager = CoreManager::global();
++    let (runtime, core, generation, _lifecycle) = {
++        // Capture the profile and its committed configuration together, then release the lock before any I/O.
++        let Ok(_config_write) = Config::try_lock_config_write() else {
++            return ProxyIpQuality::Busy;
++        };
++        // The normal core startup checks process names, so keep its lifecycle separate from this short-lived child.
++        let Ok(lifecycle) = manager.lifecycle_lock.try_lock() else {
++            return ProxyIpQuality::Busy;
++        };
++        let Some(generation) = manager.current_core_readiness_generation() else {
++            return ProxyIpQuality::Unavailable;
++        };
++        if Config::profiles().await.data_arc().current.as_deref() != Some(profile_uid.as_str()) {
++            return ProxyIpQuality::Unavailable;
++        }
++        (
++            Config::runtime().await.data_arc(),
++            Config::verge().await.data_arc().get_valid_clash_core(),
++            generation,
++            lifecycle,
++        )
++    };
++    let Some(config) = runtime.config.as_ref() else {
++        return ProxyIpQuality::Unavailable;
++    };
++    let probe = match probe::start(config, &core, &proxy_name).await {
++        Ok(Some(probe)) => probe,
++        Ok(None) => return ProxyIpQuality::Unsupported,
++        Err(_) => return ProxyIpQuality::Unavailable,
++    };
++
++    // Hold the throttle across the lookup so repeated clicks cannot fan out into batch traffic.
++    *next_probe = Some(Instant::now() + MIN_PROBE_INTERVAL);
++    let result = match timeout(LOOKUP_TIMEOUT, lookup::lookup(probe.client())).await {
++        Ok(Ok(result)) => result,
++        _ => ProxyIpQuality::Unavailable,
++    };
++    probe.stop().await;
++    if matches!(result, ProxyIpQuality::RateLimited) {
++        *next_probe = Some(Instant::now() + RATE_LIMIT_BACKOFF);
++    }
++
++    // A profile switch or reload must not publish the old node's result under a reused name.
++    if manager.current_core_readiness_generation() == Some(generation)
++        && Arc::ptr_eq(&runtime, &Config::runtime().await.data_arc())
++        && Config::profiles().await.data_arc().current.as_deref() == Some(profile_uid.as_str())
++    {
++        result
++    } else {
++        ProxyIpQuality::Unavailable
++    }
++}
+diff --git a/src-tauri/src/cmd/node_ip_quality/probe.rs b/src-tauri/src/cmd/node_ip_quality/probe.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b2b4868f674f807c54f93a38e13c75fb9908f3b
+--- /dev/null
++++ b/src-tauri/src/cmd/node_ip_quality/probe.rs
+@@ -0,0 +1,729 @@
++use anyhow::Result;
++use reqwest::Client;
++use serde_yaml_ng::Mapping;
++
++pub(super) struct GroupProbe {
++    clients: Vec<Option<Client>>,
++    #[cfg(windows)]
++    process: windows::ProbeProcess,
++}
++
++impl GroupProbe {
++    /// Returns the isolated loopback client for one target when its adapter is supported.
++    pub(super) fn client(&self, index: usize) -> Option<&Client> {
++        self.clients.get(index).and_then(Option::as_ref)
++    }
++
++    /// Stops the shared temporary core before the caller releases the lifecycle lock.
++    #[cfg_attr(not(windows), allow(clippy::unused_async, reason = "shared probe interface"))]
++    pub(super) async fn stop(self) {
++        #[cfg(windows)]
++        {
++            let Self { clients, process } = self;
++            drop(clients);
++            process.stop().await;
++        }
++        #[cfg(not(windows))]
++        drop(self);
++    }
++}
++
++pub(super) struct Probe {
++    group: GroupProbe,
++}
++
++impl Probe {
++    /// Returns the only client's authenticated loopback proxy for single-node probes.
++    pub(super) fn client(&self) -> &Client {
++        self.group.client(0).expect("single-node probe has a client")
++    }
++
++    /// Stops the temporary process before the caller releases the lifecycle lock.
++    #[cfg_attr(not(windows), allow(clippy::unused_async, reason = "shared probe interface"))]
++    pub(super) async fn stop(self) {
++        self.group.stop().await;
++    }
++}
++
++/// Starts one isolated bundled core for the supported targets in a group.
++#[cfg_attr(
++    not(windows),
++    allow(clippy::unnecessary_wraps, clippy::unused_async, reason = "shared probe interface")
++)]
++pub(super) async fn start_group(
++    config: &Mapping,
++    core: &str,
++    targets: &[super::ProxyIpQualityTarget],
++) -> Result<Option<GroupProbe>> {
++    #[cfg(windows)]
++    {
++        windows::start_group(config, core, targets).await
++    }
++    #[cfg(not(windows))]
++    {
++        let _ = (config, core, targets);
++        Ok(None)
++    }
++}
++
++/// Use the bundled Windows core without reloading the currently running one.
++#[cfg_attr(
++    not(windows),
++    allow(clippy::unnecessary_wraps, clippy::unused_async, reason = "shared probe interface")
++)]
++pub(super) async fn start(config: &Mapping, core: &str, proxy_name: &str) -> Result<Option<Probe>> {
++    let target = super::ProxyIpQualityTarget {
++        proxy_name: proxy_name.to_owned(),
++        provider_name: None,
++    };
++    Ok(start_group(config, core, std::slice::from_ref(&target))
++        .await?
++        .map(|group| Probe { group }))
++}
++
++#[cfg(windows)]
++mod windows {
++    use super::GroupProbe;
++    use super::super::ProxyIpQualityTarget;
++    use crate::core::manager::create_and_assign_sidecar_job;
++    use anyhow::{Context as _, Result, bail};
++    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
++    use md5::{Digest as _, Md5};
++    use regex::Regex;
++    use reqwest::{Client, Proxy, redirect::Policy};
++    use serde::Serialize;
++    use serde_yaml_ng::{Mapping, Value};
++    use std::{
++        collections::{HashMap, HashSet},
++        os::windows::io::OwnedHandle,
++        path::{Path, PathBuf},
++        process::Stdio,
++        time::Duration,
++    };
++    use tempfile::TempDir;
++    use tokio::{
++        io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
++        process::{Child, Command},
++        task::JoinHandle,
++        time::timeout,
++    };
++    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
++
++    const START_TIMEOUT: Duration = Duration::from_secs(7);
++    const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
++    const READY_DELAY: Duration = Duration::from_millis(650);
++    const STOP_TIMEOUT: Duration = Duration::from_secs(2);
++    const LISTENER_PREFIX: &str = "verge-ip-quality-";
++    const PROXY_USER: &str = "probe";
++    const MAX_CHAIN_LENGTH: usize = 12;
++
++    #[derive(Serialize)]
++    #[serde(rename_all = "kebab-case")]
++    struct ProbeConfig<'a> {
++        mode: &'static str,
++        log_level: &'static str,
++        ipv6: bool,
++        proxies: Vec<Value>,
++        proxy_providers: Mapping,
++        proxy_groups: Vec<ProbeProxyGroup>,
++        listeners: Vec<ProbeListener<'a>>,
++        rules: [&'static str; 1],
++    }
++
++    #[derive(Serialize)]
++    #[serde(rename_all = "kebab-case")]
++    struct ProbeProxyGroup {
++        name: String,
++        #[serde(rename = "type")]
++        kind: &'static str,
++        #[serde(rename = "use")]
++        use_providers: Vec<String>,
++        filter: String,
++        empty_fallback: &'static str,
++    }
++
++    #[derive(Serialize)]
++    struct ProbeListener<'a> {
++        name: String,
++        #[serde(rename = "type")]
++        kind: &'static str,
++        listen: &'static str,
++        port: &'static str,
++        proxy: String,
++        users: [ProbeUser<'a>; 1],
++    }
++
++    #[derive(Serialize)]
++    struct ProbeUser<'a> {
++        username: &'static str,
++        password: &'a str,
++    }
++
++    pub(super) struct ProbeProcess {
++        child: Child,
++        _job: OwnedHandle,
++        _data: TempDir,
++        stdout_drain: JoinHandle<()>,
++    }
++
++    impl ProbeProcess {
++        /// Reap the child before the temporary directory is dropped.
++        pub(super) async fn stop(mut self) {
++            let _ = self.child.start_kill();
++            let _ = timeout(STOP_TIMEOUT, self.child.wait()).await;
++        }
++    }
++
++    impl Drop for ProbeProcess {
++        /// The job handle kills the child even if the IPC request is cancelled.
++        fn drop(&mut self) {
++            self.stdout_drain.abort();
++        }
++    }
++
++    struct PreparedProvider {
++        config: Value,
++        nodes: Vec<ProviderNode>,
++    }
++
++    struct ProviderNode {
++        effective_name: String,
++        kind: String,
++        dialer_proxy: Option<String>,
++    }
++
++    /// Isolates supported targets in one child with authenticated, ephemeral loopback listeners.
++    pub(super) async fn start_group(
++        config: &Mapping,
++        core: &str,
++        targets: &[ProxyIpQualityTarget],
++    ) -> Result<Option<GroupProbe>> {
++        let executable_name = match core {
++            "verge-mihomo" => "verge-mihomo.exe",
++            "verge-mihomo-alpha" => "verge-mihomo-alpha.exe",
++            _ => return Ok(None),
++        };
++        let executable = std::env::current_exe()?.with_file_name(executable_name);
++        let data = tempfile::Builder::new().prefix("verge-ip-quality-").tempdir()?;
++        let mut secret = [0_u8; 24];
++        getrandom::fill(&mut secret)?;
++        let password = URL_SAFE_NO_PAD.encode(secret);
++        let (yaml, listener_indexes) = prepare_config(config, targets, data.path(), &password).await?;
++        if listener_indexes.iter().all(Option::is_none) {
++            return Ok(None);
++        }
++
++        // Do not inherit Mihomo config overrides, command hooks, or externally set proxy variables.
++        let mut child = Command::new(executable)
++            .creation_flags(CREATE_NO_WINDOW)
++            .env_clear()
++            .envs(
++                ["SystemRoot", "WINDIR"]
++                    .into_iter()
++                    .filter_map(|key| std::env::var_os(key).map(|value| (key, value))),
++            )
++            .env("TEMP", data.path())
++            .env("TMP", data.path())
++            .current_dir(data.path())
++            .arg("-d")
++            .arg(data.path())
++            .args(["-f", "-"])
++            .stdin(Stdio::piped())
++            .stdout(Stdio::piped())
++            .stderr(Stdio::null())
++            .kill_on_drop(true)
++            .spawn()
++            .context("Failed to start the IP quality probe")?;
++        let job = create_and_assign_sidecar_job(child.id().context("Probe process did not start")?)?;
++        let mut stdin = child.stdin.take().context("Probe stdin is unavailable")?;
++        let stdout = child.stdout.take().context("Probe stdout is unavailable")?;
++        let mut lines = BufReader::new(stdout).lines();
++
++        let ports = timeout(START_TIMEOUT, async {
++            // The config contains node credentials. Send it on stdin, not via a path or argument.
++            stdin.write_all(yaml.as_bytes()).await?;
++            drop(stdin);
++            let mut ports = HashMap::new();
++            while let Some(line) = lines.next_line().await? {
++                for listener_index in &listener_indexes {
++                    let Some(listener_index) = listener_index else {
++                        continue;
++                    };
++                    if ports.contains_key(listener_index) {
++                        continue;
++                    }
++                    let listener_name = listener_name(*listener_index);
++                    if let Some(port) = listener_port(&line, &listener_name) {
++                        ports.insert(*listener_index, port);
++                    }
++                }
++                if ports.len() == listener_indexes.iter().filter(|index| index.is_some()).count() {
++                    tokio::time::sleep(READY_DELAY).await;
++                    return Ok(ports);
++                }
++            }
++            bail!("Probe listeners did not start")
++        })
++        .await
++        .context("Probe startup timed out")??;
++
++        let stdout_drain = tokio::spawn(async move {
++            while let Ok(Some(_)) = lines.next_line().await {}
++        });
++        let process = ProbeProcess {
++            child,
++            _job: job,
++            _data: data,
++            stdout_drain,
++        };
++
++        let mut clients = Vec::with_capacity(targets.len());
++        for listener_index in listener_indexes {
++            let client = listener_index
++                .and_then(|index| ports.get(&index).copied())
++                .map(|port| {
++                    let proxy = Proxy::all(format!("http://127.0.0.1:{port}"))?.basic_auth(PROXY_USER, &password);
++                    Client::builder()
++                        .no_proxy()
++                        .proxy(proxy)
++                        .https_only(true)
++                        .redirect(Policy::none())
++                        .timeout(REQUEST_TIMEOUT)
++                        .build()
++                })
++                .transpose()?;
++            clients.push(client);
++        }
++
++        if clients.iter().all(Option::is_none) {
++            process.stop().await;
++            return Ok(None);
++        }
++
++        Ok(Some(GroupProbe { clients, process }))
++    }
++
++    /// Builds isolated listeners and keeps unsupported targets in their original positions.
++    async fn prepare_config(
++        config: &Mapping,
++        targets: &[ProxyIpQualityTarget],
++        data_dir: &Path,
++        password: &str,
++    ) -> Result<(String, Vec<Option<usize>>)> {
++        let mut provider_cache = HashMap::<String, Option<PreparedProvider>>::new();
++        let mut providers = Mapping::new();
++        let mut proxy_groups = Vec::new();
++        let mut proxies_by_name = HashMap::<String, Value>::new();
++        let mut proxies = Vec::new();
++        let mut listeners = Vec::new();
++        let mut listener_indexes = vec![None; targets.len()];
++        let selector_prefix = &password[..8];
++
++        for (target_index, target) in targets.iter().enumerate() {
++            let proxy = if let Some(provider_name) = target.provider_name.as_deref() {
++                if !provider_cache.contains_key(provider_name) {
++                    let index = provider_cache.len();
++                    let prepared = prepare_provider(config, provider_name, data_dir, index).await?;
++                    provider_cache.insert(provider_name.to_owned(), prepared);
++                }
++                let Some(Some(provider)) = provider_cache.get(provider_name) else {
++                    continue;
++                };
++                let mut matching = provider.nodes.iter().filter(|node| node.effective_name == target.proxy_name);
++                let Some(node) = matching.next() else {
++                    continue;
++                };
++                if matching.next().is_some()
++                    || !is_leaf_type(&node.kind)
++                    || target.proxy_name.is_empty()
++                    || target.proxy_name.contains('`')
++                {
++                    continue;
++                }
++
++                let chain = match node.dialer_proxy.as_deref() {
++                    None | Some("") | Some("DIRECT") => Some(Vec::new()),
++                    Some(upstream) => collect_chain(config, upstream).map(|nodes| nodes.into_iter().cloned().collect()),
++                };
++                let Some(chain) = chain else {
++                    continue;
++                };
++                if !can_merge_chain(&proxies_by_name, &chain) {
++                    continue;
++                }
++                merge_chain(&mut proxies_by_name, &mut proxies, chain);
++
++                let provider_key = Value::String(provider_name.to_owned());
++                if !providers.contains_key(&provider_key) {
++                    providers.insert(provider_key, provider.config.clone());
++                }
++                let selector = format!("verge-ip-quality-{selector_prefix}-provider-{target_index}");
++                proxy_groups.push(ProbeProxyGroup {
++                    name: selector.clone(),
++                    kind: "select",
++                    use_providers: vec![provider_name.to_owned()],
++                    filter: format!("^{}$", regex::escape(&target.proxy_name)),
++                    empty_fallback: "REJECT",
++                });
++                selector
++            } else {
++                let Some(chain) = collect_chain(config, &target.proxy_name)
++                    .map(|nodes| nodes.into_iter().cloned().collect::<Vec<_>>())
++                else {
++                    continue;
++                };
++                if !can_merge_chain(&proxies_by_name, &chain) {
++                    continue;
++                }
++                merge_chain(&mut proxies_by_name, &mut proxies, chain);
++                target.proxy_name.clone()
++            };
++
++            let listener_index = listeners.len();
++            listener_indexes[target_index] = Some(listener_index);
++            listeners.push(ProbeListener {
++                name: listener_name(listener_index),
++                kind: "http",
++                listen: "127.0.0.1",
++                port: "0",
++                proxy,
++                users: [ProbeUser {
++                    username: PROXY_USER,
++                    password,
++                }],
++            });
++        }
++
++        let yaml = serde_yaml_ng::to_string(&ProbeConfig {
++            mode: "rule",
++            log_level: "info",
++            ipv6: true,
++            proxies,
++            proxy_providers: providers,
++            proxy_groups,
++            listeners,
++            rules: ["MATCH,REJECT"],
++        })?;
++        Ok((yaml, listener_indexes))
++    }
++
++    /// Copies a provider cache into the temporary home and removes all update settings.
++    async fn prepare_provider(
++        config: &Mapping,
++        provider_name: &str,
++        data_dir: &Path,
++        index: usize,
++    ) -> Result<Option<PreparedProvider>> {
++        let Some(original) = config
++            .get("proxy-providers")
++            .and_then(Value::as_mapping)
++            .and_then(|providers| providers.iter().find(|(name, _)| name.as_str() == Some(provider_name)))
++            .and_then(|(_, provider)| provider.as_mapping())
++        else {
++            return Ok(None);
++        };
++        let Some(kind) = original.get("type").and_then(Value::as_str) else {
++            return Ok(None);
++        };
++        if original
++            .get("override")
++            .and_then(Value::as_mapping)
++            .is_some_and(|overrides| overrides.get("override-expr").is_some_and(value_is_nonempty))
++        {
++            return Ok(None);
++        }
++
++        let mut provider = original.clone();
++        remove_value(&mut provider, "health-check");
++        let proxy_nodes = match kind {
++            "inline" => original.get("payload").and_then(Value::as_sequence).cloned(),
++            "file" | "http" => {
++                if original.get("age-secret-key").is_some_and(value_is_nonempty) {
++                    return Ok(None);
++                }
++                let Some(source) = provider_cache_path(original, kind) else {
++                    return Ok(None);
++                };
++                let Some(bytes) = tokio::fs::read(&source).await.ok() else {
++                    return Ok(None);
++                };
++                let Some(document) = serde_yaml_ng::from_slice::<Value>(&bytes).ok() else {
++                    return Ok(None);
++                };
++                let Some(nodes) = document.get("proxies").and_then(Value::as_sequence).cloned() else {
++                    return Ok(None);
++                };
++
++                let cache_name = format!("verge-ip-quality-provider-{index}.yaml");
++                tokio::fs::write(data_dir.join(&cache_name), bytes).await?;
++                set_value(&mut provider, "type", Value::String("file".to_owned()));
++                set_value(&mut provider, "path", Value::String(cache_name));
++                for field in ["url", "proxy", "header", "interval", "size-limit"] {
++                    remove_value(&mut provider, field);
++                }
++                Some(nodes)
++            }
++            _ => None,
++        };
++        let Some(proxy_nodes) = proxy_nodes else {
++            return Ok(None);
++        };
++        let Some(nodes) = collect_provider_nodes(original, &proxy_nodes) else {
++            return Ok(None);
++        };
++        Ok(Some(PreparedProvider {
++            config: Value::Mapping(provider),
++            nodes,
++        }))
++    }
++
++    /// Resolves only existing provider files below the application's data directory.
++    fn provider_cache_path(provider: &Mapping, kind: &str) -> Option<PathBuf> {
++        let root = crate::utils::dirs::app_home_dir().ok()?;
++        let canonical_root = std::fs::canonicalize(root).ok()?;
++        let source = match provider.get("path").and_then(Value::as_str) {
++            Some("") if kind == "http" => hashed_provider_cache_path(provider, &canonical_root)?,
++            Some(raw_path) => {
++                let path = Path::new(raw_path);
++                if !is_local_path(path)
++                    || path.components().any(|component| matches!(component, std::path::Component::ParentDir))
++                {
++                    return None;
++                }
++                if path.is_absolute() {
++                    path.to_path_buf()
++                } else {
++                    canonical_root.join(path)
++                }
++            }
++            None if kind == "http" => hashed_provider_cache_path(provider, &canonical_root)?,
++            None => return None,
++        };
++        let canonical_source = std::fs::canonicalize(source).ok()?;
++        (canonical_source.starts_with(&canonical_root) && canonical_source.is_file()).then_some(canonical_source)
++    }
++
++    /// Applies Mihomo's provider name filters and supported static name overrides.
++    fn collect_provider_nodes(provider: &Mapping, proxies: &[Value]) -> Option<Vec<ProviderNode>> {
++        let filter_text = match provider.get("filter") {
++            Some(value) => value.as_str()?,
++            None => "",
++        };
++        let filters = compile_patterns(filter_text)?;
++        let exclude_text = match provider.get("exclude-filter") {
++            Some(value) => value.as_str()?,
++            None => "",
++        };
++        let excludes = compile_patterns(exclude_text)?;
++        let exclude_types = match provider.get("exclude-type") {
++            Some(value) => value.as_str()?,
++            None => "",
++        }
++            .split('|')
++            .filter(|kind| !kind.is_empty())
++            .collect::<Vec<_>>();
++        let overrides = provider.get("override").and_then(Value::as_mapping);
++        let mut seen_raw_names = HashSet::new();
++        let mut nodes = Vec::new();
++
++        for proxy in proxies {
++            let Some(mapping) = proxy.as_mapping() else {
++                continue;
++            };
++            let Some(raw_name) = mapping.get("name").and_then(Value::as_str) else {
++                continue;
++            };
++            let Some(kind) = mapping.get("type").and_then(Value::as_str) else {
++                continue;
++            };
++            if exclude_types.iter().any(|excluded| excluded.eq_ignore_ascii_case(kind))
++                || excludes.iter().any(|regex| regex.is_match(raw_name))
++                || (!filters.is_empty() && !filters.iter().any(|regex| regex.is_match(raw_name)))
++                || seen_raw_names.contains(raw_name)
++            {
++                continue;
++            }
++
++            let effective_name = apply_name_overrides(raw_name, overrides)?;
++            let dialer_proxy = effective_dialer_proxy(mapping, provider, overrides)?;
++            seen_raw_names.insert(raw_name.to_owned());
++            nodes.push(ProviderNode {
++                effective_name,
++                kind: kind.to_owned(),
++                dialer_proxy,
++            });
++        }
++        Some(nodes)
++    }
++
++    /// Reproduces the supported regex, prefix, and suffix provider name transformations.
++    fn apply_name_overrides(raw_name: &str, overrides: Option<&Mapping>) -> Option<String> {
++        let mut name = raw_name.to_owned();
++        let proxy_names = match overrides.and_then(|overrides| overrides.get("proxy-name")) {
++            Some(value) => Some(value.as_sequence()?),
++            None => None,
++        };
++        if let Some(proxy_names) = proxy_names {
++            for replacement in proxy_names {
++                let replacement = replacement.as_mapping()?;
++                let pattern = replacement.get("pattern")?.as_str()?;
++                let target = replacement.get("target")?.as_str()?;
++                if target.contains("$&") || target.contains("$+") || target.contains("$`") || target.contains("$'") {
++                    return None;
++                }
++                name = Regex::new(pattern).ok()?.replace_all(&name, target).into_owned();
++            }
++        }
++        if let Some(prefix) = overrides.and_then(|overrides| overrides.get("additional-prefix")) {
++            name.insert_str(0, prefix.as_str()?);
++        }
++        if let Some(suffix) = overrides.and_then(|overrides| overrides.get("additional-suffix")) {
++            name.push_str(suffix.as_str()?);
++        }
++        Some(name)
++    }
++
++    /// Resolves the final static dialer before the provider node enters the temporary core.
++    fn effective_dialer_proxy(
++        node: &Mapping,
++        provider: &Mapping,
++        overrides: Option<&Mapping>,
++    ) -> Option<Option<String>> {
++        let value = overrides.and_then(|overrides| overrides.get("dialer-proxy")).or_else(|| {
++            provider
++                .get("dialer-proxy")
++                .filter(|value| value.as_str().is_some_and(|proxy| !proxy.is_empty()))
++        }).or_else(|| node.get("dialer-proxy"));
++        match value {
++            Some(value) => Some(Some(value.as_str()?.to_owned())),
++            None => Some(None),
++        }
++    }
++
++    /// Compiles Mihomo's backtick-separated provider regex alternatives.
++    fn compile_patterns(raw: &str) -> Option<Vec<Regex>> {
++        if raw.is_empty() {
++            return Some(Vec::new());
++        }
++        raw.split('`').map(|pattern| Regex::new(pattern).ok()).collect()
++    }
++
++    /// Resolves Mihomo's URL hash cache without allowing the child to fetch the URL.
++    fn hashed_provider_cache_path(provider: &Mapping, config_root: &Path) -> Option<PathBuf> {
++        let url = provider.get("url").and_then(Value::as_str)?;
++        let mut digest = Md5::new();
++        digest.update(url.as_bytes());
++        let hash = digest.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
++        Some(config_root.join("proxies").join(hash))
++    }
++
++    /// Returns whether a YAML value represents a non-empty sequence, map, or string.
++    fn value_is_nonempty(value: &Value) -> bool {
++        value.as_str().is_some_and(|value| !value.is_empty())
++            || value.as_sequence().is_some_and(|value| !value.is_empty())
++            || value.as_mapping().is_some_and(|value| !value.is_empty())
++    }
++
++    /// Inserts a serialized config value using a string key.
++    fn set_value(mapping: &mut Mapping, key: &str, value: Value) {
++        mapping.insert(Value::String(key.to_owned()), value);
++    }
++
++    /// Removes a serialized config value using a string key.
++    fn remove_value(mapping: &mut Mapping, key: &str) {
++        mapping.remove(&Value::String(key.to_owned()));
++    }
++
++    /// Rejects UNC and parent-relative sources before touching the filesystem.
++    fn is_local_path(path: &Path) -> bool {
++        use std::path::{Component, Prefix};
++        match path.components().next() {
++            Some(Component::Prefix(prefix)) => matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)),
++            _ => true,
++        }
++    }
++
++    /// Copies only uniquely named inline nodes and their static dialer chain.
++    fn collect_chain<'a>(config: &'a Mapping, target: &str) -> Option<Vec<&'a Value>> {
++        let nodes = config.get("proxies")?.as_sequence()?;
++        let mut name = target;
++        let mut seen = HashSet::new();
++        let mut chain = Vec::new();
++
++        loop {
++            if name.is_empty() || chain.len() == MAX_CHAIN_LENGTH || !seen.insert(name) {
++                return None;
++            }
++            let mut matches = nodes.iter().filter(|node| node.get("name").and_then(Value::as_str) == Some(name));
++            let node = matches.next()?;
++            if matches.next().is_some() || !is_leaf_type(node.get("type")?.as_str()?) {
++                return None;
++            }
++            chain.push(node);
++
++            match node.get("dialer-proxy") {
++                None => return Some(chain),
++                Some(value) => match value.as_str()? {
++                    "" | "DIRECT" => return Some(chain),
++                    upstream => name = upstream,
++                },
++            }
++        }
++    }
++
++    /// Verifies a target's chain will not shadow a different node already selected for the group.
++    fn can_merge_chain(proxies: &HashMap<String, Value>, chain: &[Value]) -> bool {
++        chain.iter().all(|proxy| {
++            proxy
++                .get("name")
++                .and_then(Value::as_str)
++                .is_some_and(|name| proxies.get(name).is_none_or(|existing| existing == proxy))
++        })
++    }
++
++    /// Adds a verified static chain to the temporary core config.
++    fn merge_chain(proxies_by_name: &mut HashMap<String, Value>, proxies: &mut Vec<Value>, chain: Vec<Value>) {
++        for proxy in chain {
++            if let Some(name) = proxy.get("name").and_then(Value::as_str) {
++                if !proxies_by_name.contains_key(name) {
++                    proxies_by_name.insert(name.to_owned(), proxy.clone());
++                    proxies.push(proxy);
++                }
++            }
++        }
++    }
++
++    /// Exclude built-ins, routing groups and unknown adapters from standalone probes.
++    fn is_leaf_type(kind: &str) -> bool {
++        matches!(
++            kind,
++            "ss" | "ssr"
++                | "socks5"
++                | "http"
++                | "vmess"
++                | "vless"
++                | "trojan"
++                | "snell"
++                | "hysteria"
++                | "hysteria2"
++                | "wireguard"
++                | "tuic"
++                | "ssh"
++                | "mieru"
++                | "anytls"
++                | "naive"
++        )
++    }
++
++    /// Names each authenticated listener independently for startup port tracking.
++    fn listener_name(index: usize) -> String {
++        format!("{LISTENER_PREFIX}{index}")
++    }
++
++    /// Accepts a port only from the exact listener's structured startup message.
++    fn listener_port(line: &str, listener_name: &str) -> Option<u16> {
++        let marker = format!("msg=\"HTTP[{listener_name}] proxy listening at: 127.0.0.1:");
++        let (_, port) = line.split_once(&marker)?;
++        port.strip_suffix('"')?.parse().ok().filter(|port| *port != 0)
++    }
++}
+diff --git a/src-tauri/src/core/manager/mod.rs b/src-tauri/src/core/manager/mod.rs
+index dde3482cf510aaa69228c21a4ff234ca24c1105c..5b5752937c101af3e9a471cbaeac373678b60c35 100644
+--- a/src-tauri/src/core/manager/mod.rs
++++ b/src-tauri/src/core/manager/mod.rs
+@@ -2,6 +2,8 @@ mod config;
+ pub(crate) use config::ConfigUpdateGuard;
+ mod lifecycle;
+ mod state;
++#[cfg(windows)]
++pub(crate) use state::create_and_assign_sidecar_job;
+ 
+ use anyhow::Result;
+ use arc_swap::{ArcSwap, ArcSwapOption};
+diff --git a/src-tauri/src/core/manager/state.rs b/src-tauri/src/core/manager/state.rs
+index d30549b916379ae67debed8e5f06e1ff61a9abe2..653df691a7c36d22b84605abb8fa2b108f9b6ef7 100644
+--- a/src-tauri/src/core/manager/state.rs
++++ b/src-tauri/src/core/manager/state.rs
+@@ -597,7 +597,8 @@ mod readiness_tests {
+ }
+ 
+ #[cfg(target_os = "windows")]
+-fn create_and_assign_sidecar_job(child_pid: u32) -> Result<OwnedHandle> {
++/// Assigns the child to a job that terminates it when the job handle is closed.
++pub(crate) fn create_and_assign_sidecar_job(child_pid: u32) -> Result<OwnedHandle> {
+     unsafe {
+         let raw_job: HANDLE = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+         if raw_job.is_null() {
+diff --git a/src-tauri/src/ipc.rs b/src-tauri/src/ipc.rs
+index 334ef1ccbfc2dd9ab5f917dd9330be0f1a2e4fff..e598995e6015c58d70c3e6606b5c3590a5bb9780 100644
+--- a/src-tauri/src/ipc.rs
++++ b/src-tauri/src/ipc.rs
+@@ -39,6 +39,8 @@ pub fn builder() -> tauri_specta::Builder<tauri::Wry> {
+             cmd::change_clash_core,
+             cmd::get_runtime_config,
+             cmd::get_proxy_view,
++            cmd::node_ip_quality::query_proxy_ip_quality,
++            cmd::node_ip_quality::group::query_proxy_group_ip_quality,
+             cmd::get_runtime_yaml,
+             cmd::get_runtime_logs,
+             cmd::get_runtime_proxy_chain_config,
 diff --git a/src/components/home/ip-info-card.tsx b/src/components/home/ip-info-card.tsx
-index 6df77a1..1f48c82 100644
+index 6df77a1fae4efb2ab62169c230db69898a8fc208..1f48c82b8f8db65ce232f2d19d9cdf1bb2335e90 100644
 --- a/src/components/home/ip-info-card.tsx
 +++ b/src/components/home/ip-info-card.tsx
 @@ -342,6 +342,14 @@ export const IpInfoCard = () => {
@@ -48,8 +1625,539 @@ index 6df77a1..1f48c82 100644
              </Box>
            </Box>
  
+diff --git a/src/components/proxy/proxy-groups.tsx b/src/components/proxy/proxy-groups.tsx
+index 494fc551e91e1231ad67806111e42b912a9aa3be..e43043e3419209cf2b89bde5c4daa9b34d41f56e 100644
+--- a/src/components/proxy/proxy-groups.tsx
++++ b/src/components/proxy/proxy-groups.tsx
+@@ -19,11 +19,15 @@ import {
+   StickyVirtualList,
+   type StickyVirtualListHandle,
+ } from '@/components/base'
+-import { useProfiles } from '@/hooks/use-profiles'
++import { useCachedProfiles, useProfiles } from '@/hooks/use-profiles'
+ import { useProxySelection } from '@/hooks/use-proxy-selection'
+ import { useVerge } from '@/hooks/use-verge'
+ import { useProxiesData, useSystemData } from '@/providers/app-data-context'
+ import delayManager from '@/services/delay'
++import {
++  queryProxyGroupIpQuality,
++  type NodeIpQualityContext,
++} from '@/services/node-ip-quality'
+ import {
+   isInteractableMember,
+   resolveMember,
+@@ -90,6 +94,7 @@ function useProxyRenderState(
+ ) {
+   const { verge } = useVerge()
+   const { proxyView } = useProxiesData()
++  const { profiles } = useCachedProfiles()
+   const {
+     renderList,
+     onProxies,
+@@ -131,6 +136,27 @@ function useProxyRenderState(
+         .map(({ member }) => member)
+         .filter(isInteractableMember)
+ 
++      const profileUid = profiles?.current ?? ''
++      const profileUpdated =
++        profiles?.items?.find((profile) => profile?.uid === profileUid)
++          ?.updated ?? null
++      const qualityContexts: NodeIpQualityContext[] = occurrences.flatMap(
++        ({ member }) =>
++          member.kind === 'node'
++            ? [
++                {
++                  profileUid,
++                  profileUpdated,
++                  groupName,
++                  member,
++                },
++              ]
++            : [],
++      )
++
++      // Start the IP quality batch independently so delay feedback stays immediate.
++      void queryProxyGroupIpQuality(qualityContexts)
++
+       debugLog(`[ProxyGroups] 找到代理数量: ${interactable.length}`)
+ 
+       const url = delayManager.getUrl(groupName)
+diff --git a/src/components/proxy/proxy-ip-quality.tsx b/src/components/proxy/proxy-ip-quality.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d04fe50d083434128add79af1885b2a5f4ff573
+--- /dev/null
++++ b/src/components/proxy/proxy-ip-quality.tsx
+@@ -0,0 +1,179 @@
++import { Box, Tooltip, Typography } from '@mui/material'
++import { useTranslation } from 'react-i18next'
++
++import type { NodeIpQualityState } from '@/services/node-ip-quality'
++
++interface Props {
++  state: NodeIpQualityState
++  fullWidth?: boolean
++}
++
++const STATUS_TEXT = {
++  zh: {
++    loading: '查询中',
++    notListed: 'IPv6 未收录',
++    rateLimited: '查询频繁',
++    busy: '核心忙碌',
++    unsupported: '不支持',
++    failed: '查询失败',
++    riskReference: '风险参考',
++    purity: '纯净度',
++    egressIp: '出口 IP',
++    residential: '住宅IP',
++    broadcast: '广播IP',
++  },
++  zhtw: {
++    loading: '查詢中',
++    notListed: 'IPv6 未收錄',
++    rateLimited: '查詢頻繁',
++    busy: '核心忙碌',
++    unsupported: '不支援',
++    failed: '查詢失敗',
++    riskReference: '風險參考',
++    purity: '純淨度',
++    egressIp: '出口 IP',
++    residential: '住宅IP',
++    broadcast: '廣播IP',
++  },
++  en: {
++    loading: 'Checking',
++    notListed: 'IPv6 not listed',
++    rateLimited: 'Rate limited',
++    busy: 'Core busy',
++    unsupported: 'Unsupported',
++    failed: 'Query failed',
++    riskReference: 'Risk ref.',
++    purity: 'Purity',
++    egressIp: 'Egress IP',
++    residential: 'Res IP',
++    broadcast: 'Bcast IP',
++  },
++} as const
++
++/** Maps the compact status labels to the app's active Chinese locale. */
++const resolveStatusText = (language: string | undefined) => {
++  const normalized = language?.toLowerCase().replaceAll('_', '-') ?? ''
++  if (
++    normalized === 'zhtw' ||
++    normalized.startsWith('zh-tw') ||
++    normalized.startsWith('zh-hant')
++  ) {
++    return STATUS_TEXT.zhtw
++  }
++  if (normalized.startsWith('zh')) return STATUS_TEXT.zh
++  return STATUS_TEXT.en
++}
++
++/** Keeps provider names and the full egress address in the tooltip. */
++export const ProxyIpQuality = ({ state, fullWidth = false }: Props) => {
++  const { t, i18n } = useTranslation()
++  const labels = resolveStatusText(i18n.resolvedLanguage)
++
++  if (state.status === 'idle') return null
++
++  let summary: string
++  let details: string
++
++  if (state.status === 'loading') {
++    summary = labels.loading
++    details = summary
++  } else if (state.status === 'notListed') {
++    summary = labels.notListed
++    details = summary
++  } else if (state.status === 'rateLimited') {
++    summary = labels.rateLimited
++    details = summary
++  } else if (state.status === 'busy') {
++    summary = labels.busy
++    details = summary
++  } else if (state.status === 'unsupported') {
++    summary = labels.unsupported
++    details = summary
++  } else if (state.status === 'unavailable' || state.status === 'queryFailed') {
++    summary = labels.failed
++    details = summary
++  } else {
++    const source =
++      state.source === 'ipure'
++        ? 'IPure (ipure.dev)'
++        : state.source === 'ippure'
++          ? 'IPPure (ippure.com)'
++          : 'IPQS (1ms.dog)'
++    const unknown = t('home.components.ipInfo.labels.unknown')
++    const score = state.score ?? unknown
++    const residential =
++      state.residential === null
++        ? unknown
++        : t(
++            state.residential
++              ? 'home.components.ipInfo.labels.yes'
++              : 'home.components.ipInfo.labels.no',
++          )
++    const broadcast =
++      state.broadcast === null
++        ? unknown
++        : t(
++            state.broadcast
++              ? 'home.components.ipInfo.labels.yes'
++              : 'home.components.ipInfo.labels.no',
++          )
++    const residentialLabel = t(
++      'home.components.ipInfo.labels.isResidential',
++    )
++    const broadcastLabel = t('home.components.ipInfo.labels.isBroadcast')
++    const scoreLabel =
++      state.source === 'ipqs'
++        ? labels.purity
++        : state.source === 'ipure'
++          ? labels.riskReference
++          : t('home.components.ipInfo.labels.riskScore')
++    const egress = state.ip?.trim()
++    const scoreText =
++      state.source === 'ipqs' && state.score !== null ? `${score}/100` : score
++
++    summary = [
++      `${scoreLabel} ${score}`,
++      `${labels.residential} ${residential}`,
++      `${labels.broadcast} ${broadcast}`,
++    ].join(' · ')
++    details = [
++      `${scoreLabel}: ${scoreText} (${source})`,
++      `${residentialLabel}: ${residential}`,
++      `${broadcastLabel}: ${broadcast}`,
++      ...(egress ? [`${labels.egressIp}: ${egress}`] : []),
++    ].join('\n')
++  }
++
++  return (
++    <Tooltip
++      title={details}
++      arrow
++      placement="top"
++      slotProps={{ tooltip: { sx: { whiteSpace: 'pre-line' } } }}
++    >
++      <Box
++        component="span"
++        aria-label={details}
++        sx={{
++          display: 'block',
++          gridColumn: fullWidth ? '1 / -1' : undefined,
++          lineHeight: '14px',
++          minWidth: 0,
++          maxWidth: '100%',
++          overflow: 'hidden',
++          whiteSpace: 'nowrap',
++          textOverflow: 'ellipsis',
++          color: 'text.secondary',
++        }}
++      >
++        <Typography
++          component="span"
++          variant="caption"
++          sx={{ fontSize: 10, lineHeight: '14px', whiteSpace: 'nowrap' }}
++        >
++          {summary}
++        </Typography>
++      </Box>
++    </Tooltip>
++  )
++}
+diff --git a/src/components/proxy/proxy-item-mini.tsx b/src/components/proxy/proxy-item-mini.tsx
+index 5bc9026b573afcc26576f05ffb9a8d243c299bc4..a00f003af49cc7e4945a1714d795be378ba40967 100644
+--- a/src/components/proxy/proxy-item-mini.tsx
++++ b/src/components/proxy/proxy-item-mini.tsx
+@@ -11,6 +11,8 @@ import {
+   type ResolvedProxyMember,
+ } from '@/types/proxy-view'
+ 
++import { ProxyIpQuality } from './proxy-ip-quality'
++
+ interface Props {
+   group: ProxyGroupView
+   member: ResolvedProxyMember
+@@ -31,10 +33,9 @@ export const ProxyItemMini = (props: Props) => {
+   const { t } = useTranslation()
+ 
+   // -1/<=0 为不显示，-2 为 loading
+-  const { delayValue, isPreset, timeout, onDelay } = useProxyDelayState(
+-    member,
+-    group.name,
+-  )
++  const { delayValue, isPreset, timeout, onDelay, ipQuality } =
++    useProxyDelayState(member, group.name)
++  const hasQuality = !isPreset && ipQuality.status !== 'idle'
+ 
+   return (
+     <ListItemButton
+@@ -46,9 +47,14 @@ export const ProxyItemMini = (props: Props) => {
+         {
+           height: 56,
+           borderRadius: 1.5,
++          py: 0.5,
+           pl: 1.5,
+           pr: 1,
+-          justifyContent: 'space-between',
++          display: 'grid',
++          gridTemplateColumns: 'minmax(0, 1fr) auto',
++          gridTemplateRows: hasQuality
++            ? 'minmax(0, 1fr) 14px'
++            : 'minmax(0, 1fr)',
+           alignItems: 'center',
+         },
+         ({ palette: { mode, primary } }) => {
+@@ -92,6 +98,7 @@ export const ProxyItemMini = (props: Props) => {
+             wordBreak: 'break-all',
+             overflow: 'hidden',
+             whiteSpace: 'nowrap',
++            lineHeight: hasQuality ? '16px' : undefined,
+           }}
+         >
+           {name}
+@@ -103,7 +110,7 @@ export const ProxyItemMini = (props: Props) => {
+               display: 'flex',
+               flexWrap: 'nowrap',
+               flex: 'none',
+-              marginTop: '4px',
++              marginTop: hasQuality ? '1px' : '4px',
+             }}
+           >
+             {now && (
+@@ -155,7 +162,14 @@ export const ProxyItemMini = (props: Props) => {
+         )}
+       </Box>
+       <Box
+-        sx={{ ml: 0.5, color: 'primary.main', display: isPreset ? 'none' : '' }}
++        sx={{
++          ml: 0.5,
++          minWidth: 0,
++          display: isPreset ? 'none' : 'flex',
++          alignItems: 'center',
++          gap: 0.5,
++          color: 'primary.main',
++        }}
+       >
+         {!unresolved && delayValue === -2 && (
+           <Widget>
+@@ -183,15 +197,16 @@ export const ProxyItemMini = (props: Props) => {
+           // 显示延迟
+           <Widget
+             className="the-delay"
++            sx={({ palette }) => ({
++              flex: '0 0 auto',
++              color: delayManager.formatDelayColor(delayValue, timeout),
++              ':hover': { bgcolor: alpha(palette.primary.main, 0.15) },
++            })}
+             onClick={(e) => {
+               e.preventDefault()
+               e.stopPropagation()
+               void onDelay()
+             }}
+-            sx={({ palette }) => ({
+-              color: delayManager.formatDelayColor(delayValue, timeout),
+-              ':hover': { bgcolor: alpha(palette.primary.main, 0.15) },
+-            })}
+           >
+             {delayManager.formatDelay(delayValue, timeout)}
+           </Widget>
+@@ -208,6 +223,7 @@ export const ProxyItemMini = (props: Props) => {
+             />
+           )}
+       </Box>
++      {hasQuality && <ProxyIpQuality state={ipQuality} fullWidth />}
+       {!unresolved && group.fixed && group.fixed === name && (
+         // 展示 fixed 状态
+         <span
+diff --git a/src/components/proxy/proxy-item.tsx b/src/components/proxy/proxy-item.tsx
+index 7b279c3a6ee155f7548d0206a23a16ebbee16a03..e85c744682daf076acb14900d7a2fce6eed909af 100644
+--- a/src/components/proxy/proxy-item.tsx
++++ b/src/components/proxy/proxy-item.tsx
+@@ -21,6 +21,8 @@ import {
+   type ResolvedProxyMember,
+ } from '@/types/proxy-view'
+ 
++import { ProxyIpQuality } from './proxy-ip-quality'
++
+ interface Props {
+   group: ProxyGroupView
+   member: ResolvedProxyMember
+@@ -58,10 +60,8 @@ export const ProxyItem = (props: Props) => {
+   const now = member.kind === 'group' ? member.group.now : undefined
+ 
+   // -1/<=0 为不显示，-2 为 loading
+-  const { delayValue, isPreset, timeout, onDelay } = useProxyDelayState(
+-    member,
+-    group.name,
+-  )
++  const { delayValue, isPreset, timeout, onDelay, ipQuality } =
++    useProxyDelayState(member, group.name)
+ 
+   return (
+     <ListItem sx={sx}>
+@@ -98,6 +98,7 @@ export const ProxyItem = (props: Props) => {
+         ]}
+       >
+         <ListItemText
++          sx={{ minWidth: 0 }}
+           title={name}
+           secondary={
+             <>
+@@ -135,10 +136,15 @@ export const ProxyItem = (props: Props) => {
+         <ListItemIcon
+           sx={{
+             justifyContent: 'flex-end',
++            minWidth: 0,
++            maxWidth: '60%',
++            flex: '0 1 auto',
++            gap: 0.5,
+             color: 'primary.main',
+             display: isPreset ? 'none' : '',
+           }}
+         >
++          <ProxyIpQuality state={ipQuality} />
+           {!unresolved && delayValue === -2 && (
+             <Widget>
+               <BaseLoading />
+@@ -166,15 +172,16 @@ export const ProxyItem = (props: Props) => {
+             // 显示延迟
+             <Widget
+               className="the-delay"
++              sx={({ palette }) => ({
++                flex: '0 0 auto',
++                color: delayManager.formatDelayColor(delayValue, timeout),
++                ':hover': { bgcolor: alpha(palette.primary.main, 0.15) },
++              })}
+               onClick={(e) => {
+                 e.preventDefault()
+                 e.stopPropagation()
+                 void onDelay()
+               }}
+-              sx={({ palette }) => ({
+-                color: delayManager.formatDelayColor(delayValue, timeout),
+-                ':hover': { bgcolor: alpha(palette.primary.main, 0.15) },
+-              })}
+             >
+               {delayManager.formatDelay(delayValue, timeout)}
+             </Widget>
+diff --git a/src/hooks/use-profiles.ts b/src/hooks/use-profiles.ts
+index 71196bd3650b2a45d0cdbda9b597c42304110163..ae785f15e7d2cf5eb336d48672b742479f66849a 100644
+--- a/src/hooks/use-profiles.ts
++++ b/src/hooks/use-profiles.ts
+@@ -95,3 +95,18 @@ export const useProfiles = () => {
+     isStale: !profiles && !error && !isValidating, // 检测是否处于异常状态
+   }
+ }
++
++/** Reads the shared profile snapshot without revalidating on virtual row mounts. */
++export const useCachedProfiles = () => {
++  const { data: profiles } = useQuery({
++    queryKey: profilesQueryKey,
++    queryFn: getProfiles,
++    revalidateOnMount: false,
++    refetchOnWindowFocus: false,
++    refetchOnReconnect: false,
++    refetchInterval: false,
++    retry: false,
++  })
++
++  return { profiles }
++}
+diff --git a/src/hooks/use-proxy-delay-state.ts b/src/hooks/use-proxy-delay-state.ts
+index f8a07f29941be459f39664e08fd1ca38fae92b86..05d604fd9dfc64d0344cc4da6a711314d1d2eb80 100644
+--- a/src/hooks/use-proxy-delay-state.ts
++++ b/src/hooks/use-proxy-delay-state.ts
+@@ -1,8 +1,21 @@
+ import { useLockFn } from 'ahooks'
+-import { useCallback, useEffect, useReducer } from 'react'
++import {
++  useCallback,
++  useEffect,
++  useReducer,
++  useSyncExternalStore,
++} from 'react'
+ 
++import { useCachedProfiles } from '@/hooks/use-profiles'
+ import { useVerge } from '@/hooks/use-verge'
+ import delayManager, { type DelayUpdate } from '@/services/delay'
++import {
++  getNodeIpQualityKey,
++  getNodeIpQualitySnapshot,
++  queryNodeIpQuality,
++  subscribeNodeIpQuality,
++  type NodeIpQualityState,
++} from '@/services/node-ip-quality'
+ import {
+   isInteractableMember,
+   memberDetails,
+@@ -27,8 +40,10 @@ export interface UseProxyDelayState {
+   isPreset: boolean
+   timeout: number
+   onDelay: () => Promise<void>
++  ipQuality: NodeIpQualityState
+ }
+ 
++/** Shares one manual latency action with its independent, opt-in IP lookup. */
+ export function useProxyDelayState(
+   member: ResolvedProxyMember,
+   groupName: string,
+@@ -38,8 +53,35 @@ export function useProxyDelayState(
+   const unresolved = member.kind === 'unresolved'
+   const isPreset = unresolved || PRESET_PROXY_NAMES.includes(name)
+   const [delayState, setDelayState] = useReducer(identity, INITIAL_DELAY)
++  const { profiles } = useCachedProfiles()
+   const { verge } = useVerge()
+   const timeout = verge?.default_latency_timeout || 10000
++  const profileUid = profiles?.current ?? ''
++  const profileUpdated =
++    profiles?.items?.find((profile) => profile?.uid === profileUid)?.updated ??
++    null
++  const qualityContext = {
++    profileUid,
++    profileUpdated,
++    groupName,
++    member,
++  }
++  const qualityKey = getNodeIpQualityKey(qualityContext)
++
++  const subscribeQuality = useCallback(
++    (listener: () => void) =>
++      subscribeNodeIpQuality(qualityKey, listener),
++    [qualityKey],
++  )
++  const readQuality = useCallback(
++    () => getNodeIpQualitySnapshot(qualityKey),
++    [qualityKey],
++  )
++  const ipQuality = useSyncExternalStore(
++    subscribeQuality,
++    readQuality,
++    readQuality,
++  )
+ 
+   useEffect(() => {
+     if (isPreset) return
+@@ -85,6 +127,8 @@ export function useProxyDelayState(
+ 
+   const onDelay = useLockFn(async () => {
+     if (!isInteractableMember(member)) return
++    // Keep the IP lookup exclusive to the manual gesture and off the latency path.
++    void queryNodeIpQuality(qualityContext)
+     setDelayState({ delay: -2, updatedAt: Date.now() })
+     setDelayState(await delayManager.checkDelay(member, groupName, timeout))
+   })
+@@ -95,5 +139,6 @@ export function useProxyDelayState(
+     isPreset,
+     timeout,
+     onDelay,
++    ipQuality,
+   }
+ }
 diff --git a/src/locales/ar/home.json b/src/locales/ar/home.json
-index 4bf0359..d2bcbdc 100644
+index 4bf03590fd0988c2bf64ab34825b361cee7b17c6..d2bcbdc4711bcb08374dc96a1195bc46588fcd24 100644
 --- a/src/locales/ar/home.json
 +++ b/src/locales/ar/home.json
 @@ -79,6 +79,11 @@
@@ -65,7 +2173,7 @@ index 4bf0359..d2bcbdc 100644
          "unknown": "Unknown"
        },
 diff --git a/src/locales/de/home.json b/src/locales/de/home.json
-index 4bcaf99..8ccd546 100644
+index 4bcaf99c4a647578e6e092ff7ffd90024281549c..8ccd5464536f259bfadb8e10579215bbb9187cbf 100644
 --- a/src/locales/de/home.json
 +++ b/src/locales/de/home.json
 @@ -79,6 +79,11 @@
@@ -81,7 +2189,7 @@ index 4bcaf99..8ccd546 100644
          "unknown": "Unbekannt"
        },
 diff --git a/src/locales/en/home.json b/src/locales/en/home.json
-index e4ec3b6..9a8ef68 100644
+index e4ec3b6a7a89ce9a564ee9e8bfa2cc09f0619122..9a8ef68321c678970ed3cac2dd7a207dcd8a421b 100644
 --- a/src/locales/en/home.json
 +++ b/src/locales/en/home.json
 @@ -79,6 +79,11 @@
@@ -97,7 +2205,7 @@ index e4ec3b6..9a8ef68 100644
          "unknown": "Unknown"
        },
 diff --git a/src/locales/es/home.json b/src/locales/es/home.json
-index 5c36116..9ac682f 100644
+index 5c3611623ad271ed29567dbe859087b1bf872a8d..9ac682fd2146d14bd21320172de7a4d41fa13c63 100644
 --- a/src/locales/es/home.json
 +++ b/src/locales/es/home.json
 @@ -79,6 +79,11 @@
@@ -113,7 +2221,7 @@ index 5c36116..9ac682f 100644
          "unknown": "Desconocido"
        },
 diff --git a/src/locales/fa/home.json b/src/locales/fa/home.json
-index 468522a..d259a9b 100644
+index 468522ab95e3f14fa3f009e4e01de1bce28eb372..d259a9b346e8edf3ad0c2336891fe142f35ede5d 100644
 --- a/src/locales/fa/home.json
 +++ b/src/locales/fa/home.json
 @@ -79,6 +79,11 @@
@@ -129,7 +2237,7 @@ index 468522a..d259a9b 100644
          "unknown": "Unknown"
        },
 diff --git a/src/locales/id/home.json b/src/locales/id/home.json
-index 5bfb7dc..0f51e50 100644
+index 5bfb7dc6063175b2041ef6b5a5200aaea23dd82d..0f51e50796afd56a4b14e8de052c5aaca37b9049 100644
 --- a/src/locales/id/home.json
 +++ b/src/locales/id/home.json
 @@ -79,6 +79,11 @@
@@ -145,7 +2253,7 @@ index 5bfb7dc..0f51e50 100644
          "unknown": "Unknown"
        },
 diff --git a/src/locales/jp/home.json b/src/locales/jp/home.json
-index 96f8b42..849e474 100644
+index 96f8b426ee9ff09d1f36703cb5dd395c7fa40d9f..849e47470e6509599d4aefa5247d7759fa0524b0 100644
 --- a/src/locales/jp/home.json
 +++ b/src/locales/jp/home.json
 @@ -79,6 +79,11 @@
@@ -161,7 +2269,7 @@ index 96f8b42..849e474 100644
          "unknown": "不明"
        },
 diff --git a/src/locales/ko/home.json b/src/locales/ko/home.json
-index d818523..7ae2496 100644
+index d8185234485af54b768dcea3fd3ed026f06e8055..7ae2496c59c072902b11e1b166376e58a966e040 100644
 --- a/src/locales/ko/home.json
 +++ b/src/locales/ko/home.json
 @@ -79,6 +79,11 @@
@@ -177,7 +2285,7 @@ index d818523..7ae2496 100644
          "unknown": "알 수 없음"
        },
 diff --git a/src/locales/pt/home.json b/src/locales/pt/home.json
-index 8df3dcc..09e1bc3 100644
+index 8df3dcc7764270a2120244fd8ecd834f725f6131..09e1bc3b9b756c8a5238ba256c87afc52873b372 100644
 --- a/src/locales/pt/home.json
 +++ b/src/locales/pt/home.json
 @@ -79,6 +79,11 @@
@@ -193,7 +2301,7 @@ index 8df3dcc..09e1bc3 100644
          "unknown": "Desconhecido"
        },
 diff --git a/src/locales/ru/home.json b/src/locales/ru/home.json
-index d46e3d2..7ab2315 100644
+index d46e3d2275991f13265da4c00660cd7aa060c90a..7ab231559be8af78a7b1812ff569a57845104552 100644
 --- a/src/locales/ru/home.json
 +++ b/src/locales/ru/home.json
 @@ -79,6 +79,11 @@
@@ -209,7 +2317,7 @@ index d46e3d2..7ab2315 100644
          "unknown": "Неизвестно"
        },
 diff --git a/src/locales/tr/home.json b/src/locales/tr/home.json
-index 845b2e9..9c4f1bb 100644
+index 845b2e961708a0374d95af85f95dd9a686c9af89..9c4f1bbc77a950e288299cdac6c099b74ee5f839 100644
 --- a/src/locales/tr/home.json
 +++ b/src/locales/tr/home.json
 @@ -79,6 +79,11 @@
@@ -225,7 +2333,7 @@ index 845b2e9..9c4f1bb 100644
          "unknown": "Bilinmiyor"
        },
 diff --git a/src/locales/tt/home.json b/src/locales/tt/home.json
-index b04be2a..bcc20e8 100644
+index b04be2af32bf9a486df11f9924bb5b45f44c023f..bcc20e8e2069e30d723640613d97f7abaed5bf81 100644
 --- a/src/locales/tt/home.json
 +++ b/src/locales/tt/home.json
 @@ -79,6 +79,11 @@
@@ -241,7 +2349,7 @@ index b04be2a..bcc20e8 100644
          "unknown": "Unknown"
        },
 diff --git a/src/locales/zh/home.json b/src/locales/zh/home.json
-index dd73294..8434116 100644
+index dd73294a04b6199a164452efb271a2fa20dcb5fc..8434116ec4eb35a7d277bafa7c3879c31add26ba 100644
 --- a/src/locales/zh/home.json
 +++ b/src/locales/zh/home.json
 @@ -79,6 +79,11 @@
@@ -257,7 +2365,7 @@ index dd73294..8434116 100644
          "unknown": "未知"
        },
 diff --git a/src/locales/zhtw/home.json b/src/locales/zhtw/home.json
-index 3c7c4be..5d40617 100644
+index 3c7c4be926fcb1eb57e8e6f217153bf090e52add..5d406172313f24f747664b8d2ac4c4f1073b0b9f 100644
 --- a/src/locales/zhtw/home.json
 +++ b/src/locales/zhtw/home.json
 @@ -79,6 +79,11 @@
@@ -273,7 +2381,7 @@ index 3c7c4be..5d40617 100644
          "unknown": "未知"
        },
 diff --git a/src/services/api.ts b/src/services/api.ts
-index b7f6641..6ff9d77 100644
+index b7f6641a24ac396dee210e49eae14f027090823a..6ff9d77ac12938b1270b966357f8361ff9f0a5ab 100644
 --- a/src/services/api.ts
 +++ b/src/services/api.ts
 @@ -29,111 +29,61 @@ interface IpInfo {
@@ -449,8 +2557,433 @@ index b7f6641..6ff9d77 100644
            try {
              data = await response.json()
            } catch {
+diff --git a/src/services/bindings.ts b/src/services/bindings.ts
+index 4a1623bdc6146c79f76806a71f8c78f594e761ba..f1839838dee0e8b56cc4646401fca54571b2a565 100644
+--- a/src/services/bindings.ts
++++ b/src/services/bindings.ts
+@@ -64,6 +64,23 @@ export const commands = {
+   getRuntimeConfig: () =>
+     __TAURI_INVOKE<{ [key in string]: JsonValue } | null>('get_runtime_config'),
+   getProxyView: () => __TAURI_INVOKE<ProxyViewV1_Serialize>('get_proxy_view'),
++  /**  Queries one explicitly selected node without switching the active proxy group. */
++  queryProxyIpQuality: (profileUid: string, proxyName: string) =>
++    __TAURI_INVOKE<ProxyIpQuality>('query_proxy_ip_quality', {
++      profileUid,
++      proxyName,
++    }),
++  /**  Checks explicitly requested group nodes without selecting them in the main core. */
++  queryProxyGroupIpQuality: (
++    profileUid: string,
++    targets: ProxyIpQualityTarget[],
++    onResult: Channel<ProxyIpQualityUpdate>,
++  ) =>
++    __TAURI_INVOKE<ProxyIpQualityUpdate[]>('query_proxy_group_ip_quality', {
++      profileUid,
++      targets,
++      onResult,
++    }),
+   getRuntimeYaml: () => __TAURI_INVOKE<string>('get_runtime_yaml'),
+   getRuntimeLogs: () => __TAURI_INVOKE<RuntimeLogs>('get_runtime_logs'),
+   getRuntimeProxyChainConfig: (proxyChainExitNode: string) =>
+@@ -829,6 +846,33 @@ export type ProxyGroupView_Serialize = {
+   members: ProxyMemberRef[]
+ } & ProxyCapabilities
+ 
++export type ProxyIpQuality =
++  | {
++      status: 'found'
++      source: ProxyIpQualitySource
++      ip: string | null
++      score: number | null
++      residential: boolean | null
++      broadcast: boolean | null
++    }
++  | { status: 'notListed' }
++  | { status: 'rateLimited' }
++  | { status: 'busy' }
++  | { status: 'unsupported' }
++  | { status: 'unavailable' }
++
++export type ProxyIpQualitySource = 'ipure' | 'ippure' | 'ipqs'
++
++export type ProxyIpQualityTarget = {
++  proxyName: string
++  providerName: string | null
++}
++
++export type ProxyIpQualityUpdate = {
++  index: number
++  quality: ProxyIpQuality
++}
++
+ export type ProxyMemberRef =
+   | { kind: 'group'; name: string }
+   | { kind: 'node'; name: string; recordId: string }
+diff --git a/src/services/node-ip-quality.ts b/src/services/node-ip-quality.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a8f67574ee520b27fdd1ee1150e31e29f7988de8
+--- /dev/null
++++ b/src/services/node-ip-quality.ts
+@@ -0,0 +1,357 @@
++import { Channel } from '@tauri-apps/api/core'
++
++import {
++  commands,
++  type ProxyIpQuality,
++  type ProxyIpQualityTarget,
++  type ProxyIpQualityUpdate,
++} from '@/services/bindings'
++import type { ResolvedProxyMember } from '@/types/proxy-view'
++
++export type NodeIpQualityState =
++  | { status: 'idle' }
++  | { status: 'loading' }
++  | { status: 'queryFailed' }
++  | ProxyIpQuality
++
++export interface NodeIpQualityContext {
++  profileUid: string
++  profileUpdated: number | null
++  groupName: string
++  member: ResolvedProxyMember
++}
++
++type BatchNodeContext = NodeIpQualityContext & {
++  member: Extract<ResolvedProxyMember, { kind: 'node' }>
++}
++
++const IDLE: NodeIpQualityState = { status: 'idle' }
++const LOADING: NodeIpQualityState = { status: 'loading' }
++const FOUND_TTL = 15 * 60 * 1000
++const NOT_LISTED_TTL = 5 * 60 * 1000
++const UNSUPPORTED_TTL = 60 * 60 * 1000
++const TRANSIENT_TTL = 60 * 1000
++const PRESET_NAMES = new Set([
++  'DIRECT',
++  'REJECT',
++  'REJECT-DROP',
++  'PASS',
++  'COMPATIBLE',
++])
++
++interface CacheEntry {
++  state: NodeIpQualityState
++  expiresAt: number
++}
++
++const cache = new Map<string, CacheEntry>()
++const requests = new Map<string, Promise<NodeIpQualityState>>()
++const listeners = new Map<string, Set<() => void>>()
++const batchRequests = new Map<string, Promise<void>>()
++const activeBatchNodeRequests = new Map<string, Promise<void>>()
++const requestRevisions = new Map<string, number>()
++let nextRequestRevision = 0
++
++/** A runtime ID changes on reload even when the new node keeps the same name. */
++const sourceIdentity = (member: ResolvedProxyMember) => {
++  if (member.kind !== 'node') return [member.kind, member.ref.name]
++
++  const source = member.node.source
++  const id = member.node.id ?? member.node.recordId
++  return source.kind === 'provider'
++    ? [source.kind, source.providerName, source.proxyName, id]
++    : [source.kind, source.proxyName, id]
++}
++
++/** Built-in routes and group selections are not independently probeable nodes. */
++const isPresetMember = (member: ResolvedProxyMember) => {
++  if (member.kind !== 'node') return true
++  const name = member.ref.name.trim().toUpperCase()
++  const type = member.node.type.trim().toUpperCase()
++  return PRESET_NAMES.has(name) || PRESET_NAMES.has(type)
++}
++
++/** Accepts only real, independently probeable proxy records. */
++export function isProbeableProxyMember(
++  member: ResolvedProxyMember,
++): member is Extract<ResolvedProxyMember, { kind: 'node' }> {
++  return member.kind === 'node' && !isPresetMember(member)
++}
++
++/** Separates cached results by profile revision, group, and resolved node source. */
++export function getNodeIpQualityKey(context: NodeIpQualityContext): string {
++  return JSON.stringify([
++    context.profileUid,
++    context.profileUpdated,
++    context.groupName,
++    sourceIdentity(context.member),
++  ])
++}
++
++/** Returns the latest in-memory state used by the mounted proxy row. */
++export function getNodeIpQualitySnapshot(key: string): NodeIpQualityState {
++  return cache.get(key)?.state ?? IDLE
++}
++
++/** Subscribes mounted rows to their in-memory result without adding disk state. */
++export function subscribeNodeIpQuality(
++  key: string,
++  listener: () => void,
++): () => void {
++  const subscribers = listeners.get(key) ?? new Set<() => void>()
++  subscribers.add(listener)
++  listeners.set(key, subscribers)
++
++  return () => {
++    const current = listeners.get(key)
++    current?.delete(listener)
++    if (current?.size === 0) listeners.delete(key)
++  }
++}
++
++/** Updates the row snapshot and notifies only listeners for the matching node. */
++const publish = (
++  key: string,
++  state: NodeIpQualityState,
++  ttl = TRANSIENT_TTL,
++) => {
++  cache.set(key, {
++    state,
++    expiresAt: Date.now() + ttl,
++  })
++  listeners.get(key)?.forEach((listener) => listener())
++}
++
++/** Prevents an older single-node request from replacing a newer group result. */
++const beginRequestRevision = (key: string) => {
++  const revision = ++nextRequestRevision
++  requestRevisions.set(key, revision)
++  return revision
++}
++
++const publishForRevision = (
++  key: string,
++  revision: number,
++  state: NodeIpQualityState,
++  ttl = TRANSIENT_TTL,
++) => {
++  if (requestRevisions.get(key) !== revision) return
++  publish(key, state, ttl)
++}
++
++/** Drops expired results once their virtual rows are no longer mounted. */
++const pruneExpiredEntries = (now: number) => {
++  for (const [key, entry] of cache) {
++    if (
++      entry.expiresAt <= now &&
++      !listeners.has(key) &&
++      !requests.has(key) &&
++      !activeBatchNodeRequests.has(key)
++    ) {
++      cache.delete(key)
++      requestRevisions.delete(key)
++    }
++  }
++}
++
++/** A transient result should never prevent the user from retrying a lookup. */
++const isCacheable = (state: NodeIpQualityState) =>
++  state.status === 'found' ||
++  state.status === 'notListed' ||
++  state.status === 'unsupported'
++
++/** Lookups can be reused briefly without treating an unlisted IP as permanent. */
++const ttlFor = (state: NodeIpQualityState) => {
++  if (state.status === 'found') return FOUND_TTL
++  if (state.status === 'notListed') return NOT_LISTED_TTL
++  if (state.status === 'unsupported') return UNSUPPORTED_TTL
++  return TRANSIENT_TTL
++}
++
++/** Calls the profile-scoped command only for explicitly selected core nodes. */
++export function queryNodeIpQuality(
++  context: NodeIpQualityContext,
++): Promise<NodeIpQualityState> {
++  const { profileUid, member } = context
++  const key = getNodeIpQualityKey(context)
++  const now = Date.now()
++  pruneExpiredEntries(now)
++  const cached = cache.get(key)
++
++  if (
++    cached &&
++    isCacheable(cached.state) &&
++    cached.expiresAt > now
++  ) {
++    return Promise.resolve(cached.state)
++  }
++
++  const activeBatch = activeBatchNodeRequests.get(key)
++  if (activeBatch) {
++    return activeBatch.then(() => getNodeIpQualitySnapshot(key))
++  }
++
++  const pending = requests.get(key)
++  if (pending) return pending
++
++  if (
++    member.kind !== 'node' ||
++    member.node.source.kind !== 'core' ||
++    isPresetMember(member)
++  ) {
++    publish(key, { status: 'unsupported' }, UNSUPPORTED_TTL)
++    return Promise.resolve({ status: 'unsupported' })
++  }
++
++  if (!profileUid) {
++    const unavailable: NodeIpQualityState = { status: 'unavailable' }
++    publish(key, unavailable)
++    return Promise.resolve(unavailable)
++  }
++
++  const revision = beginRequestRevision(key)
++  publishForRevision(key, revision, LOADING)
++
++  const request = commands
++    .queryProxyIpQuality(profileUid, member.node.source.proxyName)
++    .then((result) => {
++      publishForRevision(key, revision, result, ttlFor(result))
++      return result
++    })
++    .catch(() => {
++      const failed: NodeIpQualityState = { status: 'queryFailed' }
++      publishForRevision(key, revision, failed)
++      return failed
++    })
++    .finally(() => {
++      requests.delete(key)
++    })
++
++  requests.set(key, request)
++  return request
++}
++
++/** Runs one manual group batch and streams each node result into its row cache. */
++export function queryProxyGroupIpQuality(
++  contexts: readonly NodeIpQualityContext[],
++): Promise<void> {
++  pruneExpiredEntries(Date.now())
++  const uniqueEntries = new Map<string, BatchNodeContext>()
++  for (const context of contexts) {
++    if (isProbeableProxyMember(context.member)) {
++      uniqueEntries.set(getNodeIpQualityKey(context), {
++        ...context,
++        member: context.member,
++      })
++    }
++  }
++  const nodes = [...uniqueEntries.entries()].map(([key, context]) => ({
++    key,
++    context,
++  }))
++
++  if (nodes.length === 0) return Promise.resolve()
++
++  const { profileUid, profileUpdated, groupName } = nodes[0].context
++  const batchKey = JSON.stringify([profileUid, profileUpdated, groupName])
++  const activeBatch = batchRequests.get(batchKey)
++  if (activeBatch) return activeBatch
++
++  if (!profileUid) {
++    nodes.forEach(({ key }) => publish(key, { status: 'unavailable' }))
++    return Promise.resolve()
++  }
++
++  const revisions = nodes.map(({ key }) => beginRequestRevision(key))
++  nodes.forEach(({ key }, index) =>
++    publishForRevision(key, revisions[index], LOADING),
++  )
++
++  const targets: ProxyIpQualityTarget[] = nodes.map(({ context }) => {
++    const source = context.member.node.source
++    return {
++      proxyName: source.proxyName,
++      providerName: source.kind === 'provider' ? source.providerName : null,
++    }
++  })
++
++  const request = Promise.resolve()
++    .then(async () => {
++      const settledIndices = new Set<number>()
++      let finalized = false
++      const publishUpdate = (update: ProxyIpQualityUpdate) => {
++        if (
++          finalized ||
++          !Number.isInteger(update.index) ||
++          update.index < 0 ||
++          update.index >= nodes.length ||
++          settledIndices.has(update.index)
++        ) {
++          return
++        }
++
++        settledIndices.add(update.index)
++        const { key } = nodes[update.index]
++        publishForRevision(
++          key,
++          revisions[update.index],
++          update.quality,
++          ttlFor(update.quality),
++        )
++      }
++
++      const onResult = new Channel<ProxyIpQualityUpdate>(publishUpdate)
++
++      try {
++        const terminalUpdates = await commands.queryProxyGroupIpQuality(
++          profileUid,
++          targets,
++          onResult,
++        )
++        finalized = true
++        const terminalByIndex = new Map(
++          terminalUpdates.map((update) => [update.index, update]),
++        )
++
++        nodes.forEach(({ key }, index) => {
++          if (settledIndices.has(index)) return
++          const update = terminalByIndex.get(index)
++          const state: NodeIpQualityState = update?.quality ?? {
++            status: 'unavailable',
++          }
++          settledIndices.add(index)
++          publishForRevision(
++            key,
++            revisions[index],
++            state,
++            ttlFor(state),
++          )
++        })
++      } catch {
++        finalized = true
++        nodes.forEach(({ key }, index) => {
++          if (settledIndices.has(index)) return
++          settledIndices.add(index)
++          publishForRevision(
++            key,
++            revisions[index],
++            { status: 'unavailable' },
++          )
++        })
++      }
++    })
++    .finally(() => {
++      if (batchRequests.get(batchKey) === request) {
++        batchRequests.delete(batchKey)
++      }
++      nodes.forEach(({ key }) => {
++        if (activeBatchNodeRequests.get(key) === request) {
++          activeBatchNodeRequests.delete(key)
++        }
++      })
++    })
++
++  batchRequests.set(batchKey, request)
++  nodes.forEach(({ key }) => activeBatchNodeRequests.set(key, request))
++  return request
++}
 diff --git a/src/types/generated/i18n-keys.ts b/src/types/generated/i18n-keys.ts
-index f179663..2dae84f 100644
+index f17966301120e6bd9f366a8d4c748ac9b1a78b1f..2dae84face23502488d3580a5f7dfee91b55babd 100644
 --- a/src/types/generated/i18n-keys.ts
 +++ b/src/types/generated/i18n-keys.ts
 @@ -71,6 +71,11 @@ export const translationKeys = [
@@ -474,7 +3007,7 @@ index f179663..2dae84f 100644
    'tests.statuses.test.disallowedIsp',
    'tests.statuses.test.originalsOnly',
 diff --git a/src/types/generated/i18n-resources.ts b/src/types/generated/i18n-resources.ts
-index 9915c7d..ac5fb5f 100644
+index 9915c7de66679d3cb8bb4104148205b4e867517a..ac5fb5fe54585fe2b17d95710076a81a390608e7 100644
 --- a/src/types/generated/i18n-resources.ts
 +++ b/src/types/generated/i18n-resources.ts
 @@ -99,11 +99,16 @@ export interface TranslationResources {
