@@ -802,7 +802,7 @@ index 0000000000000000000000000000000000000000..b8f897e283f72691957d6a0b7fde4edd
 +}
 diff --git a/src-tauri/src/cmd/node_ip_quality/probe.rs b/src-tauri/src/cmd/node_ip_quality/probe.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..2b2b4868f674f807c54f93a38e13c75fb9908f3b
+index 0000000000000000000000000000000000000000..6d1f50ef55f2e96f0f17cdf54378aedbc267ba5b
 --- /dev/null
 +++ b/src-tauri/src/cmd/node_ip_quality/probe.rs
 @@ -0,0 +1,729 @@
@@ -1266,7 +1266,7 @@ index 0000000000000000000000000000000000000000..2b2b4868f674f807c54f93a38e13c75f
 +                tokio::fs::write(data_dir.join(&cache_name), bytes).await?;
 +                set_value(&mut provider, "type", Value::String("file".to_owned()));
 +                set_value(&mut provider, "path", Value::String(cache_name));
-+                for field in ["url", "proxy", "header", "interval", "size-limit"] {
++                for field in ["url", "proxy", "header", "interval", "size-limit", "payload"] {
 +                    remove_value(&mut provider, field);
 +                }
 +                Some(nodes)
